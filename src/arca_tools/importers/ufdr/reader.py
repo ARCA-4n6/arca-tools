@@ -1,0 +1,193 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Read a Cellebrite UFDR file: tagged files, decoded models and device info. Read-only, streaming.
+
+Structure used (verified 2026-12-21 against UFEDLib github.com/SEilers/UFEDLib commit df2b125 and IPED
+github.com/sepinf-inc/IPED UfedXmlReader.java):
+- report.xml at the ZIP root, namespace http://pa.cellebrite.com/report/2.0, root <project> with
+  reportVersion and id.
+- <taggedFiles><file fs path size id deleted ...>: <timestamp name=...> children, <item name="Local Path">
+  (path of the content inside the ZIP, backslashes), <item name="MD5">.
+- Decoded models at project/decodedData/modelType/model; children <field>, <multiField>, <modelField>,
+  <multiModelField>, <jumptargets>; attachments refer to tagged files by the attribute file_id and carry
+  the field attachment_extracted_path.
+- From reportVersion 8.5, DbData/database.db is a pg_dump custom-format archive and DbData/database.json
+  names the DeviceId; the device info is in "device_<DeviceId>"."DeviceInfoEntries" (EntryName, EntryValue).
+  It is read with the built-in pg_dump reader (pgdump.py), no PostgreSQL tools needed.
+  The decoded models are in report.xml and in the database (examiner information, 2026-12-21); this reader
+  uses report.xml. A database reader can replace it without touching the mapping,
+  as long as it yields the same Model dicts.
+
+The Model dict is a lossless, generic view of one <model> element:
+    {"type", "attrs": {...xml attributes...}, "fields": {name: text|None}, "field_types": {name: type},
+     "value_attrs": {name: {...}}, "multi_fields": {name: [text]}, "models": {name: Model|None},
+     "multi_models": {name: [Model]}, "jump_targets": [{"id", "ismodel"}], "other": [{"tag", ...}]}
+"""
+from __future__ import annotations
+
+import json
+import shutil
+import tempfile
+import zipfile
+from pathlib import Path
+from typing import Iterator
+from xml.etree.ElementTree import iterparse
+
+from arca_tools.importers.ufdr.pgdump import PgDump
+
+NS = "{http://pa.cellebrite.com/report/2.0}"
+
+
+def local(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1]
+
+
+def _text(el) -> str | None:
+    t = (el.text or "").strip()
+    return t if t else None
+
+
+def to_model(el) -> dict:
+    m = {"type": el.get("type"), "attrs": dict(el.attrib), "fields": {}, "field_types": {}, "value_attrs": {},
+         "multi_fields": {}, "models": {}, "multi_models": {}, "jump_targets": [], "other": []}
+    for child in el:
+        tag, name = local(child.tag), child.get("name")
+        if tag == "field":
+            m["field_types"][name] = child.get("type")
+            value = next((v for v in child if local(v.tag) == "value"), None)
+            m["fields"][name] = _text(value) if value is not None else None
+            if value is not None:
+                extra = {k: v for k, v in value.attrib.items() if k != "type"}
+                if extra:
+                    m["value_attrs"][name] = extra
+        elif tag == "multiField":
+            m["field_types"][name] = child.get("type")
+            m["multi_fields"][name] = [_text(v) for v in child if local(v.tag) == "value"]
+        elif tag == "modelField":
+            inner = next((x for x in child if local(x.tag) == "model"), None)
+            m["models"][name] = to_model(inner) if inner is not None else None
+        elif tag == "multiModelField":
+            m["multi_models"].setdefault(name, []).extend(to_model(x) for x in child if local(x.tag) == "model")
+        elif tag == "jumptargets":
+            m["jump_targets"].extend({"id": _text(t), "ismodel": t.get("ismodel")} for t in child)
+        else:
+            m["other"].append({"tag": tag, "attrs": dict(child.attrib), "text": _text(child),
+                               "children": [{"tag": local(x.tag), "attrs": dict(x.attrib), "text": _text(x)}
+                                            for x in child]})
+    for k in ("value_attrs", "multi_fields", "models", "multi_models", "jump_targets", "other"):
+        if not m[k]:
+            del m[k]
+    return m
+
+
+def to_file(el) -> dict:
+    """One <file> of taggedFiles: attributes, timestamps and metadata items, all as found."""
+    f = {"attrs": dict(el.attrib), "times": {}, "items": {}}
+    for x in el.iter():
+        tag = local(x.tag)
+        if tag == "timestamp" and x.get("name"):
+            f["times"][x.get("name")] = _text(x)
+        elif tag == "item" and x.get("name"):
+            f["items"][x.get("name")] = _text(x)
+    return f
+
+
+class UfdrSource:
+    def __init__(self, path: Path):
+        self.path = Path(path)
+        self.zip = zipfile.ZipFile(self.path)
+        self.names = set(self.zip.namelist())
+        if "report.xml" not in self.names:
+            raise ValueError("report.xml not found at the root of the UFDR file")
+        self.project: dict = {}
+        self.extractions: dict[str, dict] = {}
+        self.xml_device_info: list[tuple[str, str]] = []
+        self.tagged_files_done = False
+        self._read_project()
+
+    def _read_project(self) -> None:
+        """Attributes of the root <project> (reportVersion, id) without parsing the document."""
+        with self.zip.open("report.xml") as raw:
+            for _event, el in iterparse(raw, events=("start",)):
+                self.project = dict(el.attrib)
+                break
+
+    def open_member(self, local_path: str):
+        """Content of a file by its 'Local Path' (backslashes or slashes)."""
+        name = local_path.replace("\\", "/")
+        return self.zip.open(name)
+
+    def has_member(self, local_path: str) -> bool:
+        return local_path.replace("\\", "/") in self.names
+
+    def member_size(self, local_path: str) -> int:
+        return self.zip.getinfo(local_path.replace("\\", "/")).file_size
+
+    def events(self) -> Iterator[tuple[str, dict, dict | None]]:
+        """Yield (kind, item, context) in document order with flat memory.
+
+        kind "file": a tagged file. kind "model": a top-level model. kind "message": an InstantMessage inside
+        a Chat's Messages, yielded on its own so that chats with millions of messages need no memory; context
+        is the chat as far as it has been read (attrs, fields, participants). The Chat itself follows as a
+        "model" without its messages once it ends."""
+        elems: list = []
+        chat: dict | None = None
+        with self.zip.open("report.xml") as raw:
+            for event, el in iterparse(raw, events=("start", "end")):
+                tag = local(el.tag)
+                if event == "start":
+                    elems.append(el)
+                    if len(elems) == 1 and tag == "project":
+                        self.project = dict(el.attrib)
+                    elif len(elems) == 4 and tag == "model" and el.get("type") == "Chat":
+                        chat = {"attrs": dict(el.attrib), "fields": {}, "participants": []}
+                    continue
+                elems.pop()
+                depth = len(elems)
+                parent = elems[-1] if elems else None
+                ptag = local(parent.tag) if parent is not None else None
+                if tag == "file" and ptag == "taggedFiles":
+                    yield "file", to_file(el), None
+                    parent.remove(el)
+                elif tag == "taggedFiles":
+                    self.tagged_files_done = True
+                    el.clear()
+                elif tag == "model" and depth == 3 and ptag == "modelType":
+                    m = to_model(el)
+                    if chat is not None and m["type"] == "Chat":
+                        m["streamed_messages"] = chat.get("streamed", 0)   # yielded before as "message"
+                        chat = None
+                    yield "model", m, None
+                    parent.remove(el)
+                elif chat is not None and depth == 4 and tag == "field":
+                    value = next((v for v in el if local(v.tag) == "value"), None)
+                    chat["fields"][el.get("name")] = _text(value) if value is not None else None
+                elif chat is not None and depth == 4 and tag == "multiModelField" and el.get("name") == "Participants":
+                    chat["participants"] = [to_model(x) for x in el if local(x.tag) == "model"]
+                elif (chat is not None and depth == 5 and tag == "model" and ptag == "multiModelField"
+                      and parent.get("name") == "Messages"):
+                    chat["streamed"] = chat.get("streamed", 0) + 1
+                    yield "message", to_model(el), chat
+                    parent.remove(el)
+                elif tag == "extractionInfo":
+                    self.extractions[el.get("id")] = dict(el.attrib)
+                elif tag == "metadata" and depth == 1 and el.get("section") == "Device Info":
+                    self.xml_device_info = [(i.get("name"), _text(i) or "") for i in el.iter() if local(i.tag) == "item"]
+                    el.clear()
+
+    def device_info(self) -> tuple[list[tuple[str, str]], str]:
+        """Device info entries and where they came from. reportVersion >= 8.5: DbData/database.db, read with
+        the built-in pg_dump reader (no PostgreSQL tools needed)."""
+        if "DbData/database.db" not in self.names:
+            return self.xml_device_info, "report.xml metadata section 'Device Info'"
+        device_id = json.loads(self.zip.read("DbData/database.json")).get("DeviceId")
+        schema = f"device_{device_id}"
+        with tempfile.TemporaryFile() as tmp:   # the dump reader seeks; ZIP members only stream
+            with self.zip.open("DbData/database.db") as src:
+                shutil.copyfileobj(src, tmp, 1 << 20)
+            tmp.seek(0)
+            dump = PgDump(tmp)
+            table = next((t for t in dump.tables(schema) if t["name"] == "DeviceInfoEntries"), None)
+            if table is None:
+                return self.xml_device_info, f'DbData/database.db has no "{schema}"."DeviceInfoEntries"'
+            entries = [(r.get("EntryName") or "", r.get("EntryValue") or "") for r in dump.rows(table)]
+        return entries, f'DbData/database.db "{schema}"."DeviceInfoEntries"'

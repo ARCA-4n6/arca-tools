@@ -1,0 +1,278 @@
+# SPDX-License-Identifier: Apache-2.0
+"""UFED models (generic Model dicts from arca_tools.importers.ufdr.reader) -> ARCA v0.1 records (spec 8.4 importer output).
+
+The mapping only reads Model dicts, so it does not care whether they came from report.xml or from the
+PostgreSQL database of a newer UFDR. Every model is kept complete in `raw`.
+
+Mapping rules (documented per spec 5.2; "as stored" values are kept under x-ufed.*):
+
+message (InstantMessage, standalone or inside a Chat)
+- text = Body. Times: TimeStamp -> role `message` (the model does not say whether it is the sent or received
+  time; no guessing, spec 5.4), DateRead -> read, DateDelivered -> delivered, DateDeleted -> deleted.
+- direction: From party IsPhoneOwner True -> outgoing, False -> incoming; else the field FromIsOwner the
+  same way; else unknown. Both are statements of the tool, not inferences of the importer.
+- parties: From -> from, To -> to; kind from the value (phone, email, else handle); display_name = Name;
+  is_self = IsPhoneOwner (True/False, else null).
+- thread: id = Chat field Id if read before the messages, else the Chat model id; label = Chat Name;
+  is_group stays null (ChatType kept as x-ufed.chat_type).
+- service = Source in lowercase; status from Status (Read, Sent, Delivered, Failed, Pending, Draft; else
+  unknown); deleted from the model attribute deleted_state (Deleted -> true, Intact -> false, else null);
+  source_message_id = Identifier.
+- files: every Attachment with file_id (tagged file) or attachment_extracted_path -> role attachment.
+call
+- times: TimeStamp -> role x-ufed.timestamp. Whether UFED's TimeStamp of a call is its start is not
+  documented in the sources checked, so it is not mapped to `start`.
+- direction: Direction Incoming/Outgoing, else unknown. duration_s from Duration ([d.]hh:mm:ss[.f]).
+- parties: Parties by Role (From -> from, To -> to, else participant), is_self = IsPhoneOwner.
+- media: VideoCall True -> video, False -> audio, else null. status: Type Missed/Rejected/Blocked -> same,
+  else null (Type kept as x-ufed.call_type).
+contact
+- name = Name; Entries (PhoneNumber, EMailAddress, UserID, WebAddress) -> parties with role contact;
+  times TimeCreated -> created, TimeModified -> modified, TimeContacted -> last_contacted.
+location
+- latitude/longitude from Position (Coordinate). TimeStamp -> role x-ufed.timestamp (same reason as
+  call), EndTime -> end. label = Name, else PositionAddress. GpsHorizontalAccuracy kept as
+  x-ufed.gps_horizontal_accuracy (unit not documented).
+Chat -> one `other` record for the chat itself (participants, times), its messages as above.
+everything else -> other, with every TimeStamp field as a time with role x-ufed.<field name in lowercase>.
+
+Timestamps: encoding iso8601, raw = the text as stored, utc computed here from the offset in the text
+(spec 6.3 says the host computes it; this importer plays both roles).
+"""
+from __future__ import annotations
+
+import datetime
+import re
+
+PLUGIN = {"name": "ufdr-importer", "version": "0.1.0"}
+TZ_RE = re.compile(r"(Z|[+-]\d{2}:\d{2})$")
+DUR_RE = re.compile(r"^(?:(\d+)\.)?(\d{1,2}):(\d{2}):(\d{2})(?:\.(\d+))?$")
+PHONE_RE = re.compile(r"^\+?[\d\s()./-]{5,}$")
+MSG_STATUS = {"read": "read", "sent": "sent", "delivered": "delivered", "failed": "failed", "pending": "pending",
+              "draft": "draft"}
+CALL_STATUS = {"missed": "missed", "rejected": "rejected", "blocked": "blocked"}
+ENTRY_TYPES = {"PhoneNumber", "EMailAddress", "UserID", "WebAddress"}
+
+
+def utc(text: str | None) -> str | None:
+    if not text or not TZ_RE.search(text):
+        return None
+    try:
+        dt = datetime.datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    dt = dt.astimezone(datetime.timezone.utc)
+    frac = f".{dt.microsecond // 1000:03d}" if dt.microsecond else ""
+    return dt.strftime("%Y-%m-%dT%H:%M:%S") + frac + "Z"
+
+
+def tstamp(role: str, text: str) -> dict:
+    frac = re.search(r"\.(\d+)", text.split("T")[-1]) if "T" in text else None
+    precision = "s" if not frac else ("ms" if len(frac[1]) <= 3 else "us")
+    return {"role": role, "raw": text, "encoding": "iso8601", "utc": utc(text),
+            "tz_assumed": None if TZ_RE.search(text) else "unknown", "precision": precision, "source_note": None}
+
+
+def f(m: dict | None, name: str) -> str | None:
+    return (m or {}).get("fields", {}).get(name)
+
+
+def boolean(v: str | None) -> bool | None:
+    return {"true": True, "false": False}.get((v or "").lower())
+
+
+def deleted(m: dict) -> bool | None:
+    return {"deleted": True, "intact": False}.get((m["attrs"].get("deleted_state") or "").lower())
+
+
+def kind_of(value: str) -> str:
+    if "@" in value and not value.endswith(("@s.whatsapp.net", "@g.us")):
+        return "email"
+    if PHONE_RE.match(value):
+        return "phone"
+    return "handle"
+
+
+def norm(kind: str, value: str) -> str:
+    return re.sub(r"[^\d+]", "", value) if kind == "phone" else value.lower()
+
+
+def party(role: str, p: dict) -> dict | None:
+    value = f(p, "Identifier") or f(p, "Name")
+    if not value:
+        return None
+    kind = kind_of(value) if f(p, "Identifier") else "name"
+    return {"role": role, "kind": kind, "value": value, "value_norm": norm(kind, value),
+            "display_name": f(p, "Name"), "is_self": boolean(f(p, "IsPhoneOwner"))}
+
+
+def ufed_common(m: dict) -> dict:
+    a = m["attrs"]
+    out = {"x-ufed.model_type": m["type"], "x-ufed.model_id": a.get("id"),
+           "x-ufed.deleted_state": a.get("deleted_state"), "x-ufed.decoding_confidence": a.get("decoding_confidence"),
+           "x-ufed.source_index": a.get("source_index"), "x-ufed.extraction_id": a.get("extractionId")}
+    return {k: v for k, v in out.items() if v is not None}
+
+
+def locator(m: dict) -> str:
+    a = m["attrs"]
+    if a.get("id"):
+        return f"report.xml;model={a['id']}"
+    return f"report.xml;model_type={m['type']};source_index={a.get('source_index')}"
+
+
+def timed_fields(m: dict, roles: dict[str, str]) -> list[dict]:
+    return [tstamp(role, f(m, name)) for name, role in roles.items() if f(m, name)]
+
+
+class Mapper:
+    """Turns models into records. `resolve_file(file_id, local_path)` returns a stored sha256 or None."""
+
+    def __init__(self, resolve_file):
+        self.resolve_file = resolve_file
+        self.warnings: list[str] = []
+
+    def attachments(self, m: dict) -> list[dict]:
+        files, seen = [], set()
+        atts = list(m.get("multi_models", {}).get("Attachments", []))
+        if m.get("models", {}).get("Attachment"):
+            atts.append(m["models"]["Attachment"])
+        for att in atts:
+            sha = self.resolve_file(att["attrs"].get("file_id"), f(att, "attachment_extracted_path"))
+            if sha is None:
+                self.warnings.append(f"attachment {att['attrs'].get('id')} of {m['attrs'].get('id')}: file not in the UFDR")
+            elif sha not in seen:
+                seen.add(sha)
+                files.append({"sha256": sha, "role": "attachment"})
+        return files
+
+    def message(self, m: dict, chat: dict | None) -> dict:
+        frm = m.get("models", {}).get("From")
+        owner = boolean(f(frm, "IsPhoneOwner"))
+        if owner is None:
+            owner = boolean(f(m, "FromIsOwner"))
+        direction = {True: "outgoing", False: "incoming"}.get(owner, "unknown")
+        parties = [p for p in [party("from", frm)] if frm] + [party("to", t) for t in m.get("multi_models", {}).get("To", [])]
+        parties = [p for p in parties if p]
+        files = self.attachments(m)
+        body = f(m, "Body")
+        thread = None
+        if chat is not None:
+            thread = {"id": chat["fields"].get("Id") or chat["attrs"].get("id"),
+                      "label": chat["fields"].get("Name"), "is_group": None}
+        elif f(m, "ChatId"):
+            thread = {"id": f(m, "ChatId"), "label": None, "is_group": None}
+        source = f(m, "Source") or (chat or {}).get("fields", {}).get("Source")
+        status = f(m, "Status")
+        attrs = {"direction": direction, "service": source.lower() if source else None,
+                 "kind": "text" if body else ("media" if files else None), "thread": thread,
+                 "source_message_id": f(m, "Identifier"),
+                 "status": MSG_STATUS.get((status or "").lower(), "unknown" if status else None),
+                 "deleted": deleted(m), "subject": f(m, "Subject"),
+                 "source_artifact": f"UFED {chat['attrs'].get('type') if chat else m['type']}",
+                 **ufed_common(m)}
+        for k, v in (("x-ufed.status", status), ("x-ufed.message_type", f(m, "Type")),
+                     ("x-ufed.source", source), ("x-ufed.source_application", f(m, "SourceApplication")),
+                     ("x-ufed.folder", f(m, "Folder"))):
+            if v is not None:
+                attrs[k] = v
+        if chat is not None:
+            attrs["x-ufed.chat_model_id"] = chat["attrs"].get("id")
+            if chat["fields"].get("ChatType"):
+                attrs["x-ufed.chat_type"] = chat["fields"]["ChatType"]
+        raw = m if chat is None else {"model": m, "chat": {"attrs": chat["attrs"], "fields": dict(chat["fields"])}}
+        return {"type": "message", "locator": locator(m),
+                "times": timed_fields(m, {"TimeStamp": "message", "DateRead": "read", "DateDelivered": "delivered",
+                                          "DateDeleted": "deleted"}),
+                "parties": parties, "text": body, "files": files, "attrs": attrs, "raw": raw}
+
+    def call(self, m: dict) -> dict:
+        d = (f(m, "Direction") or "").lower()
+        direction = d if d in ("incoming", "outgoing") else "unknown"
+        parties = []
+        for p in m.get("multi_models", {}).get("Parties", []):
+            role = {"from": "from", "to": "to"}.get((f(p, "Role") or "").lower(), "participant")
+            x = party(role, p)
+            if x:
+                parties.append(x)
+        dur = DUR_RE.match(f(m, "Duration") or "")
+        duration = None
+        if dur:
+            duration = int(dur[1] or 0) * 86400 + int(dur[2]) * 3600 + int(dur[3]) * 60 + int(dur[4])
+            if dur[5]:
+                duration += float("0." + dur[5])
+        video = boolean(f(m, "VideoCall"))
+        attrs = {"direction": direction, "duration_s": duration,
+                 "service": f(m, "Source").lower() if f(m, "Source") else None,
+                 "status": CALL_STATUS.get((f(m, "Type") or "").lower()),
+                 "media": {True: "video", False: "audio"}.get(video), "deleted": deleted(m),
+                 "source_artifact": "UFED Call", **ufed_common(m)}
+        for k, v in (("x-ufed.call_type", f(m, "Type")), ("x-ufed.direction", f(m, "Direction")),
+                     ("x-ufed.duration", f(m, "Duration")), ("x-ufed.source", f(m, "Source"))):
+            if v is not None:
+                attrs[k] = v
+        return {"type": "call", "locator": locator(m), "times": timed_fields(m, {"TimeStamp": "x-ufed.timestamp"}),
+                "parties": parties, "text": None, "files": [], "attrs": attrs, "raw": m}
+
+    def contact(self, m: dict) -> dict:
+        parties = []
+        for e in m.get("multi_models", {}).get("Entries", []):
+            v = f(e, "Value")
+            if not v or e["type"] not in ENTRY_TYPES:
+                continue
+            kind = {"PhoneNumber": "phone", "EMailAddress": "email", "UserID": "user_id"}.get(e["type"], "other")
+            parties.append({"role": "contact", "kind": kind, "value": v, "value_norm": norm(kind, v),
+                            "display_name": f(m, "Name"), "is_self": None})
+        attrs = {"name": f(m, "Name"), "account": f(m, "Account"), "deleted": deleted(m),
+                 "source_artifact": "UFED Contact", **ufed_common(m)}
+        if f(m, "Source"):
+            attrs["x-ufed.source"] = f(m, "Source")
+        return {"type": "contact", "locator": locator(m),
+                "times": timed_fields(m, {"TimeCreated": "created", "TimeModified": "modified",
+                                          "TimeContacted": "last_contacted"}),
+                "parties": parties, "text": None, "files": [], "attrs": attrs, "raw": m}
+
+    def location(self, m: dict) -> dict | None:
+        pos = m.get("models", {}).get("Position")
+        try:
+            lat, lon = float(f(pos, "Latitude")), float(f(pos, "Longitude"))
+        except (TypeError, ValueError):
+            return None
+        attrs = {"latitude": lat, "longitude": lon, "label": f(m, "Name") or f(m, "PositionAddress"),
+                 "deleted": deleted(m), "source_artifact": "UFED Location", **ufed_common(m)}
+        for k, v in (("x-ufed.gps_horizontal_accuracy", f(m, "GpsHorizontalAccuracy")), ("x-ufed.source", f(m, "Source")),
+                     ("x-ufed.category", f(m, "Category")), ("x-ufed.origin", f(m, "Origin"))):
+            if v is not None:
+                attrs[k] = v
+        return {"type": "location", "locator": locator(m),
+                "times": timed_fields(m, {"TimeStamp": "x-ufed.timestamp", "EndTime": "end"}),
+                "parties": [], "text": None, "files": [], "attrs": attrs, "raw": m}
+
+    def other(self, m: dict) -> dict:
+        roles = {n: "x-ufed." + re.sub(r"[^a-z0-9_.-]", "_", n.lower())
+                 for n, t in m.get("field_types", {}).items() if t == "TimeStamp"}
+        return {"type": "other", "locator": locator(m), "times": timed_fields(m, roles), "parties": [], "text": None,
+                "files": self.attachments(m), "attrs": {"source_artifact": f"UFED {m['type']}", **ufed_common(m)},
+                "raw": m}
+
+    def records(self, kind: str, m: dict, ctx: dict | None):
+        """Yield records for one reader event."""
+        if kind == "message":
+            yield self.message(m, ctx)
+        elif m["type"] == "InstantMessage":
+            yield self.message(m, None)
+        elif m["type"] == "Chat":
+            msgs = m.get("multi_models", {}).pop("Messages", [])   # messages the reader did not stream
+            ctx = {"attrs": m["attrs"], "fields": m["fields"]}
+            for msg in msgs:
+                yield self.message(msg, ctx)
+            yield self.other(m)   # the chat itself (participants, start time), without its messages
+        elif m["type"] == "Call":
+            yield self.call(m)
+        elif m["type"] == "Contact":
+            yield self.contact(m)
+        elif m["type"] == "Location":
+            rec = self.location(m)
+            yield rec if rec else self.other(m)
+        else:
+            yield self.other(m)

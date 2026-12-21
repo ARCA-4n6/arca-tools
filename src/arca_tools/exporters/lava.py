@@ -1,0 +1,434 @@
+# SPDX-License-Identifier: Apache-2.0
+"""ARCA v0.1 package -> LAVA output folder (_lava_artifacts.db, _lava_data.lava, media/), LAVA schema v2.
+
+Usage: arca-export-lava <package.arca> <out folder> [--types message,call,contact,location,other]
+                             [--no-media] [--no-file-list]
+
+The package is opened read-only. Records are streamed from the containers (records*.jsonl) in one pass, so
+the optional position index index.sqlite is not needed; file content is found through the ZIP central
+directory. Exported are records, not raw device files: one LAVA artifact per record type (messages: one per service,
+other: one per source artifact). Every row carries the ARCA record id, the tool and the locator, so a row
+in LAVA can be traced back to the package and from there to the original input.
+
+LAVA structure written as the LEAPPs write it (checked 2026-12-21 against ALEAPP scripts/lavafuncs.py and
+scripts/ilapfuncs.py, commit 760b7a2):
+- _lava_artifacts.db: one table per artifact, sanitized column names (sanitize_sql_name), typed columns
+  datetime -> INTEGER/REAL Unix seconds UTC, number/latitude/longitude -> NUMERIC, everything else TEXT;
+  lists (several media references) as JSON text. Tables _artifact_search_patterns, _file_path_list,
+  _artifact_pattern_to_file, _lava_media_items, _lava_media_references and the view _lava_media_info.
+- _lava_data.lava: lava_schema_version 2, parser_info, modules, artifacts by category (artifact_key, name,
+  tablename, module, column_map, record_count, object_columns, data_views.conversation), meta.modules.
+- Media: media/<media_id><ext>, extraction_path "media/<media_id><ext>", media_ref_id =
+  sha1("<media_id>-<artifact name>-<name>"). The media id here is the SHA-1 of the content (the LEAPPs use
+  it for embedded media; for files they hash the source path).
+
+Not verified: how the LAVA application itself reacts to this output (LAVA is not in the sources checked).
+"""
+from __future__ import annotations
+
+import argparse
+import datetime
+import hashlib
+import json
+import mimetypes
+import os
+import platform
+import re
+import sqlite3
+import sys
+import time
+import zipfile
+from collections import OrderedDict
+from pathlib import Path
+
+NAME, VERSION = "arca-to-lava", "0.1.0"
+CHUNK = 1 << 20
+
+
+def sanitize_sql_name(name: str) -> str:
+    """Same rules as lavafuncs.sanitize_sql_name."""
+    s = re.sub(r"[^\w\s]", "", name)
+    s = re.sub(r"\s+", "_", s)
+    if s and not s[0].isalpha() and s[0] != "_":
+        s = "_" + s
+    return s.lower()
+
+
+def q(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
+SQL_TYPE = {"datetime": "INTEGER", "date": "TEXT", "number": "NUMERIC", "latitude": "NUMERIC", "longitude": "NUMERIC"}
+
+LAVA_DDL = """
+CREATE TABLE _artifact_search_patterns (id INTEGER PRIMARY KEY, module_name TEXT NOT NULL, artifact_name TEXT NOT NULL,
+    regex TEXT NOT NULL);
+CREATE TABLE _file_path_list (id INTEGER PRIMARY KEY, file_path TEXT NOT NULL, sha256 TEXT, kind TEXT);
+CREATE TABLE _artifact_pattern_to_file (id INTEGER PRIMARY KEY, artifact_search_pattern_id INTEGER NOT NULL,
+    file_path_id INTEGER NOT NULL,
+    FOREIGN KEY (artifact_search_pattern_id) REFERENCES _artifact_search_patterns(id),
+    FOREIGN KEY (file_path_id) REFERENCES _file_path_list(id));
+CREATE TABLE _lava_media_items (id TEXT PRIMARY KEY, source_path TEXT, extraction_path TEXT, type TEXT, metadata TEXT,
+    created_at INTEGER, updated_at INTEGER, is_embedded INTEGER);
+CREATE TABLE _lava_media_references (id TEXT PRIMARY KEY, media_item_id TEXT, module_name TEXT, artifact_name TEXT,
+    name TEXT, FOREIGN KEY (media_item_id) REFERENCES _lava_media_items(id));
+CREATE VIEW _lava_media_info AS SELECT lmr.id as 'media_ref_id', lmr.media_item_id, lmr.module_name, lmr.artifact_name,
+    lmr.name, lmi.source_path, lmi.extraction_path, lmi.type, lmi.metadata, lmi.created_at, lmi.updated_at,
+    lmi.is_embedded FROM _lava_media_references as lmr LEFT JOIN _lava_media_items as lmi ON lmr.media_item_id = lmi.id;
+"""
+
+PROVENANCE_COLS = ["Source Tool", "Source Locator", "ARCA Record ID"]
+
+MESSAGE_COLS = [("Timestamp", "datetime"), "Time Role", "Direction", "Sender", "Sender Name", "Recipients", "Message",
+                "Thread ID", "Thread", "Status", ("Read", "datetime"), "Deleted", ("Media", "media"), "Service"]
+CALL_COLS = [("Timestamp", "datetime"), "Time Role", "Direction", "Number", "Name", "Duration", "Status", "Media Type",
+             "Service", "Deleted"]
+CONTACT_COLS = ["Name", "Phone Numbers", "E-Mail Addresses", "Other Identifiers", ("Created", "datetime"),
+                ("Modified", "datetime"), "Account", "Deleted"]
+LOCATION_COLS = [("Timestamp", "datetime"), "Time Role", ("Latitude", "latitude"), ("Longitude", "longitude"), "Label",
+                 "Deleted", "Attributes"]
+OTHER_COLS = [("Timestamp", "datetime"), "Time Role", "All Times", "Attributes", "Raw"]
+CONVERSATION_VIEW = {"conversationDiscriminatorColumn": "Thread ID", "conversationLabelColumn": "Thread",
+                     "textColumn": "Message", "directionColumn": "Direction", "directionSentValue": "outgoing",
+                     "timeColumn": "Timestamp", "senderColumn": "Sender", "sentMessageLabelColumn": "Sender",
+                     "mediaColumn": "Media"}
+TIME_PREFERENCE = ["message", "sent", "received", "start", "x-ufed.timestamp", "recorded", "visited", "created"]
+
+
+def unix(utc: str | None):
+    if not utc:
+        return None
+    dt = datetime.datetime.fromisoformat(utc.replace("Z", "+00:00"))
+    v = (dt - datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc)).total_seconds()
+    return int(v) if v == int(v) else v
+
+
+def pick_time(times: list) -> tuple:
+    """(role, utc) of the time shown in LAVA: by TIME_PREFERENCE, else the first with a UTC value."""
+    by_role = {t[0]: t[1] for t in times if t[1]}
+    for role in TIME_PREFERENCE:
+        if role in by_role:
+            return role, by_role[role]
+    return next(((r, u) for r, u in by_role.items()), (None, None))
+
+
+def hms(seconds) -> str | None:
+    if seconds is None:
+        return None
+    s = int(seconds)
+    return f"{s // 3600:02d}:{s % 3600 // 60:02d}:{s % 60:02d}"
+
+
+class LavaWriter:
+    def __init__(self, out: Path, param_input: str):
+        out.mkdir(parents=True, exist_ok=False)
+        (out / "media").mkdir()
+        self.out = out
+        self.db = sqlite3.connect(out / "_lava_artifacts.db")
+        self.db.executescript(LAVA_DDL)
+        self.data = {"lava_schema_version": 2,
+                     "parser_info": {"leapp_name": NAME, "leapp_version": VERSION, "leapp_mode": "CLI",
+                                     "package": "Source code", "OS": platform.platform(),
+                                     "architecture": platform.machine(),
+                                     "start_timestamp": int(time.time())},
+                     "param_input": param_input, "param_output": str(out), "param_type": "arca",
+                     "param_profile": None, "profile_used": False, "case_data": {},
+                     "processing_status": "In Progress", "lava_db_name": "_lava_artifacts.db", "modules": [],
+                     "artifacts": OrderedDict(), "meta": {"modules": []}}
+        self.media_items: set[str] = set()
+
+    def artifact(self, category: str, module: str, name: str, columns: list, data_views: dict | None = None,
+                 description: str = "") -> tuple[str, list[str]]:
+        table = sanitize_sql_name(name)
+        cols, column_map, object_columns = [], {}, {}
+        for c in columns:
+            cname, ctype = (c if isinstance(c, tuple) else (c, None))
+            s = sanitize_sql_name(cname)
+            cols.append(f"{q(s)} {SQL_TYPE.get(ctype, 'TEXT')}")
+            column_map[s] = cname
+            if ctype:
+                object_columns[s] = ctype
+        self.db.execute(f"CREATE TABLE {q(table)} ({', '.join(cols)})")
+        art = {"artifact_key": table, "name": name, "tablename": table, "module": module, "column_map": column_map}
+        if object_columns:
+            art["object_columns"] = [{"name": k, "type": v} for k, v in object_columns.items()]
+        if data_views:
+            names = [c[0] if isinstance(c, tuple) else c for c in columns]
+            conv = {k: (sanitize_sql_name(v) if k not in ("directionSentValue", "sentMessageStaticLabel") and v in names
+                        else v) for k, v in data_views["conversation"].items()}
+            art["data_views"] = {"conversation": conv}
+        self.data["artifacts"].setdefault(category, []).append(art)
+        mod = next((m for m in self.data["meta"]["modules"] if m["module_name"] == module), None)
+        if not mod:
+            mod = {"module_name": module, "module_filename": f"{NAME}.py", "artifacts": []}
+            self.data["meta"]["modules"].append(mod)
+        mod["artifacts"].append({"artifact_key": table, "tablename": table, "name": name, "description": description,
+                                 "author": NAME, "created_date": "", "last_updated_date": "", "notes": "",
+                                 "category": category})
+        return table, list(column_map)
+
+    def insert(self, table: str, ncols: int, rows: list) -> None:
+        # Booleans as the text Python prints ("True"/"False"), as lavafuncs._python_text stores them.
+        rows = [[("True" if v else "False") if isinstance(v, bool) else v for v in row] for row in rows]
+        self.db.executemany(f"INSERT INTO {q(table)} VALUES ({','.join('?' * ncols)})", rows)
+
+    def finish(self, counts: dict[tuple[str, str], int]) -> None:
+        for category, arts in self.data["artifacts"].items():
+            for art in arts:
+                art["record_count"] = counts.get((category, art["tablename"]), 0)
+        for module in sorted({a["module"] for arts in self.data["artifacts"].values() for a in arts}):
+            self.data["modules"].append({"module_name": module, "module_status": "Complete"})
+        self.data["artifacts"] = OrderedDict(sorted(self.data["artifacts"].items()))
+        for category in self.data["artifacts"]:
+            self.data["artifacts"][category].sort(key=lambda a: a["name"])
+        self.data["processing_status"] = "Complete"
+        self.data["parser_info"]["end_timestamp"] = int(time.time())
+        (self.out / "_lava_data.lava").write_text(json.dumps(self.data, indent=4), encoding="utf-8")
+        self.db.commit()
+        self.db.close()
+
+
+RECORDS_RE = re.compile(r"^records(-[0-9]{3})?\.jsonl$")
+
+
+class ArcaPackage:
+    """Read-only access to a package from its containers alone (no index needed)."""
+
+    def __init__(self, pkg: Path):
+        self.pkg = pkg
+        self.manifest = json.loads((pkg / "manifest.json").read_text(encoding="utf-8"))
+        self.segments = [c["name"] for run in self.manifest["runs"] for c in run["containers"]]
+        self.zips: dict[str, zipfile.ZipFile] = {}
+        self.file_segment: dict[str, str] = {}
+        for seg in self.segments:
+            for name in self.zip(seg).namelist():
+                if name.startswith("files/"):
+                    self.file_segment.setdefault(name[6:], seg)
+
+    def zip(self, seg: str) -> zipfile.ZipFile:
+        z = self.zips.get(seg)
+        if z is None:
+            z = self.zips[seg] = zipfile.ZipFile(self.pkg / seg)
+        return z
+
+    def open_file(self, sha: str):
+        seg = self.file_segment.get(sha)
+        return self.zip(seg).open(f"files/{sha}") if seg else None
+
+    def _lines(self, match):
+        for seg in self.segments:
+            z = self.zip(seg)
+            for name in sorted(n for n in z.namelist() if match(n)):
+                with z.open(name) as f:
+                    for line in f:
+                        if line.strip():
+                            yield json.loads(line)
+
+    def records(self):
+        """Every record of every run, in container order."""
+        return self._lines(RECORDS_RE.match)
+
+    def file_names(self):
+        """Every files.jsonl line of every run."""
+        return self._lines(lambda n: n == "files.jsonl")
+
+
+class FileNames:
+    """files.jsonl lines in a temporary SQLite file next to the output, so memory stays flat for millions of files."""
+
+    def __init__(self, path: Path, lines):
+        self.path = path
+        self.db = sqlite3.connect(path)
+        self.db.execute("PRAGMA journal_mode = OFF")
+        self.db.execute("PRAGMA synchronous = OFF")
+        self.db.execute("CREATE TABLE n (seq INTEGER PRIMARY KEY, sha256 TEXT, path TEXT, name TEXT, mime TEXT, "
+                        "created TEXT, modified TEXT)")
+        batch = []
+        for x in lines:
+            times = {t.get("role"): t.get("utc") for t in x.get("times") or ()}
+            batch.append((x["sha256"], x.get("original_path"), x.get("name"), x.get("mime"), times.get("created"),
+                          times.get("modified")))
+            if len(batch) >= 5000:
+                self.db.executemany("INSERT INTO n(sha256, path, name, mime, created, modified) VALUES (?,?,?,?,?,?)",
+                                    batch)
+                batch = []
+        self.db.executemany("INSERT INTO n(sha256, path, name, mime, created, modified) VALUES (?,?,?,?,?,?)", batch)
+        self.db.execute("CREATE INDEX n_sha ON n(sha256)")
+
+    def first(self, sha: str):
+        return self.db.execute("SELECT name, path, mime, created, modified FROM n WHERE sha256=? ORDER BY seq LIMIT 1",
+                               (sha,)).fetchone()
+
+    def all_paths(self):
+        return self.db.execute("SELECT coalesce(path, name), sha256 FROM n ORDER BY seq")
+
+    def close(self):
+        self.db.close()
+        self.path.unlink()
+
+
+def flat(rec: dict) -> dict:
+    """The fields the exporter uses, in a compact shape."""
+    prov = rec.get("provenance") or {}
+    return {"record_id": rec["record_id"], "text": rec.get("text"), "attrs": rec.get("attrs") or {},
+            "raw": rec.get("raw"), "tool": prov.get("tool"),
+            "locator": rec.get("locator"),
+            "parties": [(p.get("role"), p.get("value"), p.get("display_name"), p.get("is_self"), p.get("kind"))
+                        for p in rec.get("parties") or ()],
+            "times": [(t.get("role"), t.get("utc")) for t in rec.get("times") or ()],
+            "files": [(f.get("sha256"), f.get("role")) for f in rec.get("files") or ()]}
+
+
+def export(pkg_path: Path, out: Path, types=("message", "call", "contact", "location", "other"), media: bool = True,
+           file_list: bool = True, progress=print) -> dict:
+    t0 = time.time()
+    pkg = ArcaPackage(pkg_path)
+    lw = LavaWriter(out, str(pkg_path))
+    names = FileNames(out / ".arca-file-names.sqlite", pkg.file_names())
+    lw.data["case_data"] = {"ARCA package": pkg.manifest.get("title"), "ARCA package id": pkg.manifest.get("package_id")}
+    counts: dict[tuple[str, str], int] = {}
+    tables: dict[str, tuple[str, list[str], str]] = {}
+    stats = {"media_files": 0, "media_bytes": 0}
+    category_of = {"message": "Messages", "call": "Call Logs", "contact": "Contacts", "location": "Locations",
+                   "other": "Other (ARCA)"}
+
+    def table_for(rtype: str, key: str, title: str, columns: list, views=None):
+        k = f"{rtype}:{key}"
+        if k not in tables:
+            name = title
+            t, cols = lw.artifact(category_of[rtype], f"arca_{rtype}", name, columns + PROVENANCE_COLS, views,
+                                  f"ARCA records of type {rtype}" + (f" ({key})" if key else ""))
+            tables[k] = (t, cols, category_of[rtype])
+        return tables[k]
+
+    def media_ref(sha: str, artifact_name: str) -> str | None:
+        if not media:
+            return None
+        name, src_path, mime, created, modified = names.first(sha) or (sha, None, None, None, None)
+        fh = pkg.open_file(sha)
+        if fh is None:
+            return None
+        h = hashlib.sha1()
+        ext = os.path.splitext(name)[1][:5]
+        tmp = out / "media" / f".{sha}.part"
+        with fh, open(tmp, "wb") as dst:
+            for block in iter(lambda: fh.read(CHUNK), b""):
+                h.update(block)
+                dst.write(block)
+                stats["media_bytes"] += len(block)
+        media_id = h.hexdigest()
+        data_path = out / "media" / f"{media_id}{ext}"
+        if media_id in lw.media_items:
+            tmp.unlink()
+        else:
+            os.replace(tmp, data_path)
+            lw.db.execute("INSERT OR IGNORE INTO _lava_media_items VALUES (?,?,?,?,?,?,?,?)",
+                          (media_id, src_path, f"media/{media_id}{ext}", mime or mimetypes.guess_type(name)[0],
+                           "not parsed yet", unix(created) or 0, unix(modified) or 0, 0))
+            lw.media_items.add(media_id)
+            stats["media_files"] += 1
+        ref = hashlib.sha1(f"{media_id}-{artifact_name}-{name}".encode()).hexdigest()
+        lw.db.execute("INSERT OR IGNORE INTO _lava_media_references VALUES (?,?,?,?,?)",
+                      (ref, media_id, "arca_message", artifact_name, name))
+        return ref
+
+    def prov(r):
+        return [r["tool"], r["locator"], r["record_id"]]
+
+    buffers: dict[str, list] = {}
+
+    def add(k: str, row: list):
+        t, cols, cat = tables[k]
+        buffers.setdefault(k, []).append(row)
+        counts[(cat, t)] = counts.get((cat, t), 0) + 1
+        if len(buffers[k]) >= 5000:
+            lw.insert(t, len(cols), buffers.pop(k))
+
+    def do_message(r):
+        a = r["attrs"]
+        service = a.get("service") or "unknown"
+        k = f"message:{service}"
+        name = f"ARCA Messages - {service}"
+        table_for("message", service, name, MESSAGE_COLS, {"conversation": CONVERSATION_VIEW})
+        role, utc = pick_time(r["times"])
+        read = next((u for ro, u in r["times"] if ro == "read"), None)
+        frm = next((p for p in r["parties"] if p[0] == "from"), None)
+        to = [p[1] for p in r["parties"] if p[0] == "to"]
+        refs = [x for x in (media_ref(sha, name) for sha, _role in r["files"]) if x]
+        thread = a.get("thread") or {}
+        add(k, [unix(utc), role, a.get("direction"), frm[1] if frm else None, frm[2] if frm else None,
+                ", ".join(to) or None, r["text"], thread.get("id"), thread.get("label"), a.get("status"),
+                unix(read), a.get("deleted"), (refs[0] if len(refs) == 1 else json.dumps(refs)) if refs else None,
+                a.get("service")] + prov(r))
+
+    def do_call(r):
+        a = r["attrs"]
+        table_for("call", "", "ARCA Calls", CALL_COLS)
+        role, utc = pick_time(r["times"])
+        other = next((p for p in r["parties"] if not p[3]), None) or (r["parties"][0] if r["parties"] else None)
+        add("call:", [unix(utc), role, a.get("direction"), other[1] if other else None, other[2] if other else None,
+                      hms(a.get("duration_s")), a.get("status"), a.get("media"), a.get("service"),
+                      a.get("deleted")] + prov(r))
+
+    def do_contact(r):
+        a = r["attrs"]
+        table_for("contact", "", "ARCA Contacts", CONTACT_COLS)
+        times = {ro: u for ro, u in r["times"]}
+        ids = lambda kinds: ", ".join(p[1] for p in r["parties"] if p[0] == "contact" and p[4] in kinds) or None
+        add("contact:", [a.get("name"), ids({"phone"}), ids({"email"}), ids({"user_id", "handle", "name", "other"}),
+                         unix(times.get("created")), unix(times.get("modified")), a.get("account"),
+                         a.get("deleted")] + prov(r))
+
+    def do_location(r):
+        a = r["attrs"]
+        table_for("location", "", "ARCA Locations", LOCATION_COLS)
+        role, utc = pick_time(r["times"])
+        add("location:", [unix(utc), role, a.get("latitude"), a.get("longitude"), a.get("label"), a.get("deleted"),
+                          json.dumps({k: v for k, v in a.items() if k.startswith("x-")}, ensure_ascii=False)]
+            + prov(r))
+
+    def do_other(r):
+        a = r["attrs"]
+        src = a.get("source_artifact") or a.get("x-ufed.model_type") or "other"
+        table_for("other", src, f"ARCA {src}", OTHER_COLS)
+        role, utc = pick_time(r["times"])
+        add(f"other:{src}", [unix(utc), role, json.dumps(r["times"], ensure_ascii=False),
+                             json.dumps(a, ensure_ascii=False),
+                             json.dumps(r["raw"], ensure_ascii=False, sort_keys=True)] + prov(r))
+
+    handlers = {"message": do_message, "call": do_call, "contact": do_contact, "location": do_location,
+                "other": do_other}
+    handlers = {t: h for t, h in handlers.items() if t in types}
+    skipped: dict[str, int] = {}
+    for rec in pkg.records():   # one pass over all containers
+        h = handlers.get(rec.get("type"))
+        if h is None:
+            skipped[rec.get("type")] = skipped.get(rec.get("type"), 0) + 1
+            continue
+        h(flat(rec))
+    for k, rows in buffers.items():
+        t, cols, _ = tables[k]
+        lw.insert(t, len(cols), rows)
+    if file_list:   # every stored file name of the package, as the LEAPPs list the files they found
+        lw.db.executemany("INSERT INTO _file_path_list(file_path, sha256, kind) VALUES (?,?,'file')", names.all_paths())
+    names.close()
+    lw.finish(counts)
+    stats.update(rows=sum(counts.values()), artifacts=len(tables), skipped_types=skipped,
+                 total_s=round(time.time() - t0, 1))
+    return stats
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description="ARCA package -> LAVA output folder")
+    ap.add_argument("package", type=Path)
+    ap.add_argument("out", type=Path)
+    ap.add_argument("--types", default="message,call,contact,location,other")
+    ap.add_argument("--no-media", action="store_true")
+    ap.add_argument("--no-file-list", action="store_true")
+    a = ap.parse_args(argv)
+    print(json.dumps(export(a.package, a.out, tuple(a.types.split(",")), not a.no_media, not a.no_file_list), indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

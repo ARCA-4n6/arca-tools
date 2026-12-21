@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "arca-tools"
+version = "0.1.0"
+description = "Tools for ARCA packages (Artifact Records and Case Archive): package writer, importers, exporters"
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.11"
+dependencies = ["arca-validate"]   # from arca-spec (tools/arca_validate); not on PyPI, install from a checkout
+
+[project.scripts]
+arca-import-ufdr = "arca_tools.importers.ufdr.importer:main"
+arca-export-lava = "arca_tools.exporters.lava:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

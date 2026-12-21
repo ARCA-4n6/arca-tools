@@ -1,0 +1,8 @@
+# Development and test dependencies, pinned. Licenses: see DEPENDENCIES.md.
+# Runtime: install arca-spec first (pip install <path to arca-spec>), it brings jsonschema pinned.
+pytest==9.2.0
+pluggy==1.7.0
+iniconfig==2.3.1
+packaging==26.4
+pygments==2.21.0
+colorama==0.4.6 ; sys_platform == "win32"
