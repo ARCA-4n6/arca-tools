@@ -41,6 +41,13 @@ number of CPUs minus one with `--validate` and to 0 without it: without validati
 processes costs more than it saves. The position index `index.sqlite` (spec 5.1) is written by default and can
 be left out with `--no-index`; the LAVA exporter does not need it.
 
+A UFDR can hold several extractions, for example a phone and its SIM card. The importer makes one ARCA device per
+extraction (`<device-id>-x<extraction id>`, or the id given with `--device-map 1=EXH-02`) and writes `device_id`
+on every record and file name from the item's `extractionId`. Device info entries go to the device named in their
+`sourceExtraction`. Items without a known `extractionId` are not guessed: they go to an extra device
+`<device-id>-unassigned`, and the log says so. With a single extraction there is one device and records carry no
+`device_id`. The LAVA export shows the device in the column `Device`.
+
 ## Sources checked for the UFDR format (2026-12-21)
 
 - UFEDLib, github.com/SEilers/UFEDLib, commit df2b125: `report.xml` structure, namespace, model and field

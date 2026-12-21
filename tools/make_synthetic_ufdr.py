@@ -71,6 +71,7 @@ class Ids:
     def __init__(self, rnd: random.Random):
         self.rnd = rnd
         self.source_index = 1000
+        self.extraction: str | None = "0"   # extractionId written on models; None leaves it out
 
     def uuid(self) -> str:
         return str(uuid.UUID(int=self.rnd.getrandbits(128), version=4))
@@ -78,7 +79,8 @@ class Ids:
     def attrs(self, mtype: str, deleted: str = "Intact", extra: str = "") -> str:
         self.source_index += 1
         return (f'type="{mtype}" id="{self.uuid()}" deleted_state="{deleted}" decoding_confidence="High" '
-                f'isrelated="False" source_index="{self.source_index}" extractionId="0"{extra}')
+                f'isrelated="False" source_index="{self.source_index}"'
+                + (f' extractionId="{self.extraction}"' if self.extraction is not None else "") + extra)
 
 
 def png(payload: bytes) -> bytes:
@@ -144,6 +146,9 @@ def main(argv=None) -> int:
     ap.add_argument("--filler-files", type=int, default=2, help="tagged files that no model references")
     ap.add_argument("--filler-size", type=int, default=2048)
     ap.add_argument("--device-db", action="store_true", help="write DbData/database.db with pg_dump (test machines only)")
+    ap.add_argument("--sim", action="store_true",
+                    help="add a second extraction (SIM card, extractionId 1) that holds the contacts")
+    ap.add_argument("--unassigned", action="store_true", help="write the last contact without extractionId")
     ap.add_argument("--seed", type=int, default=1)
     a = ap.parse_args(argv)
     if a.out.exists():
@@ -240,6 +245,9 @@ def main(argv=None) -> int:
                     + party(ids, peer, f"Synthetic Caller {i}", "To" if out else "From", False)
                     + "</multiModelField></model>")
             for i in range(a.contacts):
+                ids.extraction = "1" if a.sim else "0"
+                if a.unassigned and i == a.contacts - 1:
+                    ids.extraction = None
                 add("Contact",
                     f'<model {ids.attrs("Contact")}>' + field("Source", "String", "Phone")
                     + field("Name", "String", f"Synthetic Contact {i}") + field("Account", "String", None)
@@ -250,6 +258,7 @@ def main(argv=None) -> int:
                     + f'<model {ids.attrs("EMailAddress")}>' + field("Category", "String", "Home")
                     + field("Value", "String", f"contact{i}@example.invalid") + "</model>"
                     + "</multiModelField></model>")
+            ids.extraction = "0"
             for i in range(a.locations):
                 add("Location",
                     f'<model {ids.attrs("Location")}>' + field("Source", "String", "Google Maps")
@@ -278,7 +287,15 @@ def main(argv=None) -> int:
               f'containsGarbage="False" extractionType="FileSystem" xmlns="{NS}">\n')
             w('<sourceExtractions><extractionInfo id="0" name="Synthetic extraction" isCustomName="False" '
               'type="FileSystem" deviceName="Synthetic phone" fullName="Synthetic phone" index="0" IsPartialData="False" />'
-              '</sourceExtractions>\n')
+              + ('<extractionInfo id="1" name="SIM" isCustomName="False" type="SIM" deviceName="SIM" '
+                 'fullName="Synthetic SIM card" index="1" IsPartialData="False" />' if a.sim else "")
+              + '</sourceExtractions>\n')
+            info_items = [("0", "DeviceInfoSelectedManufacturer", "Synthetic"), ("0", "IMEI", "000000000000000")]
+            if a.sim:
+                info_items.append(("1", "ICCID", "89000000000000000000"))
+            w('<metadata section="Device Info">' + "".join(
+                f'<item id="{ids.uuid()}" name="{n}" sourceExtraction="{e}"><![CDATA[{v}]]></item>'
+                for e, n, v in info_items) + "</metadata>\n")
             w("<taggedFiles>\n")
             for x in files_xml:
                 w(x + "\n")

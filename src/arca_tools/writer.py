@@ -7,11 +7,12 @@ locator, optionally validates it against the JSON Schemas (spec 8.5: optional at
 rejected.jsonl; conformance is checked separately with arca-validate), deduplicates files by SHA-256 (spec 4 rule 2), stores them in
 ZIP64 segments of at most `segment_limit` bytes (spec 4 rule 3), optionally writes the position index
 index.sqlite (spec 5.1: where each record line and each stored file is) and finally the manifest with the
-hash-chained run entry, which carries the device (spec 3).
+hash-chained run entry, which lists the devices (spec 3). Records and file names name their device in
+device_id; the writer checks it against the devices (spec 8.5).
 
 Usage:
     with PackageWriter(out, schemas_dir, title=..., plugin=..., tool=..., host=..., inputs=[...],
-                       device=("dev-01", "Phone A", {"IMEI": ...})) as w:
+                       devices=[{"device_id": "dev-01", "label": "Phone A", "identifiers": {"IMEI": ...}}]) as w:
         sha = w.add_file(opener, size)          # opener() returns a new binary stream each call
         w.add_file_name({...files.jsonl line without run_id...})
         w.add_record({...record as an importer writes it...}, extra_provenance={...})
@@ -110,13 +111,13 @@ def _prepare(item: tuple, ctx: dict, schemas) -> dict:
         return {"errors": errors, "line": line, "locator": rec.get("locator")}
     first = next((t.get("utc") for t in rec.get("times") or () if isinstance(t, dict) and t.get("utc")), None)
     return {"errors": None, "line": line, "locator": rec["locator"], "record_id": rec["record_id"],
-            "type": rec["type"], "ts_utc": first,
+            "type": rec["type"], "ts_utc": first, "device_id": rec.get("device_id"),
             "files": [f.get("sha256") for f in rec.get("files") or () if isinstance(f, dict)]}
 
 
 class PackageWriter:
     def __init__(self, out: Path, schemas_dir: Path, *, title: str, plugin: dict, tool: dict, host: dict,
-                 inputs: list[dict], device: tuple[str, str | None, dict | None], operator: str | None = None,
+                 inputs: list[dict], devices: list[dict], operator: str | None = None,
                  validate: bool = False, segment_limit: int = DEFAULT_SEGMENT_LIMIT, index: bool = True,
                  workers: int = 0):
         out = Path(out)
@@ -124,7 +125,9 @@ class PackageWriter:
             raise FileExistsError(f"{out} exists; ARCA packages are never overwritten")
         self.out, self.schemas_dir = out, Path(schemas_dir)
         self.title, self.plugin, self.tool, self.host, self.inputs = title, plugin, tool, host, inputs
-        self.device_id, self.device_label, self.device_ids = device
+        self.devices: list[dict] = []
+        for d in devices:
+            self.add_device(d)
         self.operator, self.segment_limit, self.index = operator, segment_limit, index
         self.run_id, self.package_id = uuid7(), uuid7()
         self.started = utc_now()
@@ -174,8 +177,27 @@ class PackageWriter:
     def _flush(self) -> None:
         if self.db is not None and self.rows:
             # segment and entry are known only at commit; see _index_finish
-            self.db.executemany("INSERT INTO record VALUES (?,?,?,?,'',?,?)", self.rows)
+            self.db.executemany("INSERT INTO record VALUES (?,?,?,?,?,'',?,?)", self.rows)
         self.rows = []
+
+    # ------------------------------------------------------------------ devices
+    def add_device(self, device: dict) -> None:
+        """Add a device to the run (spec 3). Allowed until commit, before the first line that names it."""
+        if any(d["device_id"] == device["device_id"] for d in self.devices):
+            raise ValueError(f"device_id {device['device_id']!r} listed twice")
+        self.devices.append({"device_id": device["device_id"], "label": device.get("label"),
+                             "identifiers": device.get("identifiers") or None})
+
+    def _device_error(self, device_id) -> str | None:
+        """Spec 3 / 8.5: device_id must be a listed device; required with several devices."""
+        if device_id is None:
+            return "device_id is missing; the run has several devices" if len(self.devices) > 1 else None
+        if not any(d["device_id"] == device_id for d in self.devices):
+            return f"device_id {device_id!r} is not one of the run's devices"
+        return None
+
+    def _device_of(self, device_id):
+        return device_id or (self.devices[0]["device_id"] if len(self.devices) == 1 else None)
 
     # ------------------------------------------------------------------ files
     def _segment(self) -> zipfile.ZipFile:
@@ -218,6 +240,13 @@ class PackageWriter:
 
     def add_file_name(self, line: dict, source_sha256: str | None = None) -> None:
         line = dict(line, run_id=self.run_id)
+        error = self._device_error(line.get("device_id"))
+        if error:
+            self.n_rejected += 1
+            self.rejected_fh.write(canon({"file": "files.jsonl", "line_number": self.n_names + 1, "line": canon(line),
+                                          "reason": error}) + "\n")
+            self.log("warning", f"rejected files.jsonl line for {line.get('sha256')}: {error}")
+            return
         if self.schemas:
             errors = self.schemas.errors("files-line.schema.json", line)
             if errors:
@@ -259,6 +288,10 @@ class PackageWriter:
         if p["errors"]:
             self._reject(p["line"], p["locator"], p["errors"])
             return
+        error = self._device_error(p["device_id"])
+        if error:
+            self._reject(p["line"], p["locator"], error)
+            return
         missing = [sha for sha in p["files"] if sha not in self.stored]
         if missing:
             self._reject(p["line"], p["locator"], f"files not stored in this run: {', '.join(missing)}")
@@ -273,8 +306,8 @@ class PackageWriter:
         self.rec_in_part += 1
         self.n_records += 1
         if self.db is not None:
-            self.rows.append((p["record_id"], p["type"], self.run_id, p["ts_utc"], self.rec_parts[-1].name,
-                              self.rec_in_part))
+            self.rows.append((p["record_id"], p["type"], self.run_id, self._device_of(p["device_id"]), p["ts_utc"],
+                              self.rec_parts[-1].name, self.rec_in_part))
             if len(self.rows) >= INDEX_BATCH:
                 self._flush()
 
@@ -313,8 +346,7 @@ class PackageWriter:
         self.log_fh.close()
         entry = {"run_id": self.run_id, "kind": "import", "plugin": self.plugin, "tool": self.tool, "host": self.host,
                  "started_utc": self.started, "finished_utc": utc_now(), "operator": self.operator,
-                 "device": {"device_id": self.device_id, "label": self.device_label,
-                            "identifiers": self.device_ids or None},
+                 "devices": self.devices,
                  "inputs": self.inputs,
                  "counts": {"records": self.n_records, "files": self.n_files, "rejected": self.n_rejected},
                  "prev_hash": None}

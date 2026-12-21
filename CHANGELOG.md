@@ -12,3 +12,7 @@
   is written to the run entry.
 - The LAVA exporter reads records from the containers in one pass and no longer needs the index.
 - `--workers` defaults to 0 without validation.
+- Several devices per run (arca-spec section 3): one device per UFDR extraction, `device_id` on records and
+  `files.jsonl` lines from `extractionId`, device info by `sourceExtraction`, `--device-map`; items without a known
+  extraction go to `<device-id>-unassigned`. The writer checks `device_id` (rejected otherwise). LAVA column `Device`.
+- Synthetic UFDR generator: `--sim` (second extraction) and `--unassigned`.

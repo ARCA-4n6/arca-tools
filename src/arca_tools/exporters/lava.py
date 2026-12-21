@@ -77,7 +77,7 @@ CREATE VIEW _lava_media_info AS SELECT lmr.id as 'media_ref_id', lmr.media_item_
     lmi.is_embedded FROM _lava_media_references as lmr LEFT JOIN _lava_media_items as lmi ON lmr.media_item_id = lmi.id;
 """
 
-PROVENANCE_COLS = ["Source Tool", "Source Locator", "ARCA Record ID"]
+PROVENANCE_COLS = ["Device", "Source Tool", "Source Locator", "ARCA Record ID"]
 
 MESSAGE_COLS = [("Timestamp", "datetime"), "Time Role", "Direction", "Sender", "Sender Name", "Recipients", "Message",
                 "Thread ID", "Thread", "Status", ("Read", "datetime"), "Deleted", ("Media", "media"), "Service"]
@@ -198,6 +198,10 @@ class ArcaPackage:
         self.pkg = pkg
         self.manifest = json.loads((pkg / "manifest.json").read_text(encoding="utf-8"))
         self.segments = [c["name"] for run in self.manifest["runs"] for c in run["containers"]]
+        # device of a record: its device_id, or the only device of its run (spec 3); shown with its label
+        self.devices = {d["device_id"]: d for run in self.manifest["runs"] for d in run.get("devices") or ()}
+        self.only_device = {run["run_id"]: run["devices"][0]["device_id"] for run in self.manifest["runs"]
+                            if len(run.get("devices") or ()) == 1}
         self.zips: dict[str, zipfile.ZipFile] = {}
         self.file_segment: dict[str, str] = {}
         for seg in self.segments:
@@ -267,10 +271,13 @@ class FileNames:
         self.path.unlink()
 
 
-def flat(rec: dict) -> dict:
+def flat(rec: dict, pkg: "ArcaPackage") -> dict:
     """The fields the exporter uses, in a compact shape."""
     prov = rec.get("provenance") or {}
-    return {"record_id": rec["record_id"], "text": rec.get("text"), "attrs": rec.get("attrs") or {},
+    dev_id = rec.get("device_id") or pkg.only_device.get(rec.get("run_id"))
+    dev = pkg.devices.get(dev_id) or {}
+    return {"record_id": rec["record_id"],
+            "device": (f"{dev.get('label')} ({dev_id})" if dev.get("label") else dev_id), "text": rec.get("text"), "attrs": rec.get("attrs") or {},
             "raw": rec.get("raw"), "tool": prov.get("tool"),
             "locator": rec.get("locator"),
             "parties": [(p.get("role"), p.get("value"), p.get("display_name"), p.get("is_self"), p.get("kind"))
@@ -333,7 +340,7 @@ def export(pkg_path: Path, out: Path, types=("message", "call", "contact", "loca
         return ref
 
     def prov(r):
-        return [r["tool"], r["locator"], r["record_id"]]
+        return [r["device"], r["tool"], r["locator"], r["record_id"]]
 
     buffers: dict[str, list] = {}
 
@@ -405,7 +412,7 @@ def export(pkg_path: Path, out: Path, types=("message", "call", "contact", "loca
         if h is None:
             skipped[rec.get("type")] = skipped.get(rec.get("type"), 0) + 1
             continue
-        h(flat(rec))
+        h(flat(rec, pkg))
     for k, rows in buffers.items():
         t, cols, _ = tables[k]
         lw.insert(t, len(cols), rows)

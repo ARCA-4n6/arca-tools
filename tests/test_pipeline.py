@@ -48,7 +48,8 @@ def test_import_valid(arca_spec, ufdr, tmp_path, workers, validate_at_commit, in
     report = validate(out, full=True, schema_root=arca_spec / "schemas")   # full mode also checks every position
     assert report.valid, report.to_text()
     run = json.loads((out / "manifest.json").read_text())["runs"][0]
-    assert run["device"]["device_id"] == "dev-01"
+    assert [d["device_id"] for d in run["devices"]] == ["dev-01"]
+    assert all("device_id" not in r for r in records(out))   # one device: records belong to it implicitly
     recs = records(out)
     msgs = [r for r in recs if r["type"] == "message"]
     assert {r["attrs"]["direction"] for r in msgs} == {"incoming", "outgoing"}
@@ -58,6 +59,38 @@ def test_import_valid(arca_spec, ufdr, tmp_path, workers, validate_at_commit, in
     assert len(deleted) == 3                                           # message 6 of each chat
     for r in recs:                                                     # every record keeps its model
         assert r["raw"] and r["provenance"]["locator"].startswith("report.xml;model=")
+
+
+def test_multi_extraction_devices(arca_spec, tmp_path):
+    """A UFDR with phone and SIM extraction: one device each, nothing guessed for items without extractionId."""
+    from arca_validate import validate
+    from arca_tools.exporters.lava import export
+    from arca_tools.importers.ufdr.importer import import_ufdr
+    src = tmp_path / "sim.ufdr"
+    make_ufdr(src, "--sim", "--unassigned", "--chats", "2", "--messages-per-chat", "3", "--attachment-every", "2")
+    out = tmp_path / "p.arca"
+    stats = import_ufdr(src, out, arca_spec / "schemas" / "0.1", progress=lambda m: None)
+    assert stats["rejected"] == 0
+    report = validate(out, full=True, schema_root=arca_spec / "schemas")
+    assert report.valid, report.to_text()
+    run = json.loads((out / "manifest.json").read_text())["runs"][0]
+    devices = {d["device_id"]: d for d in run["devices"]}
+    assert set(devices) == {"dev-01-x0", "dev-01-x1", "dev-01-unassigned"}
+    assert devices["dev-01-x1"]["identifiers"] == {"ICCID": "89000000000000000000"}
+    assert "IMEI" in devices["dev-01-x0"]["identifiers"]
+    by_type: dict = {}
+    for r in records(out):
+        by_type.setdefault(r["type"], []).append(r["device_id"])
+    assert sorted(by_type["contact"]) == ["dev-01-unassigned", "dev-01-x1", "dev-01-x1"]
+    assert set(by_type["message"]) == set(by_type["call"]) == {"dev-01-x0"}
+    with zipfile.ZipFile(next((out / "containers").glob("*.zip"))) as z:
+        lines = [json.loads(x) for x in z.read("files.jsonl").splitlines()]
+    assert lines and {x["device_id"] for x in lines} == {"dev-01-x0"}
+    lava = tmp_path / "lava"
+    export(out, lava, progress=lambda m: None)
+    db = sqlite3.connect(lava / "_lava_artifacts.db")
+    assert {d for (d,) in db.execute("SELECT device FROM arca_contacts")} == {
+        "SIM - Synthetic SIM card (dev-01-x1)", "Not assigned to an extraction by the UFDR (dev-01-unassigned)"}
 
 
 def test_record_ids_stable(arca_spec, ufdr, tmp_path):
@@ -112,7 +145,7 @@ def test_device_info_from_pg_dump(tmp_path):
     p = tmp_path / "db.ufdr"
     make_ufdr(p, "--device-db")
     entries, source = UfdrSource(p).device_info()
-    assert ("Model", "Synthetic phone") in entries and "DeviceInfoEntries" in source
+    assert ("Model", "Synthetic phone", "0") in entries and "DeviceInfoEntries" in source
 
 
 def test_pgdump_copy_unescape():

@@ -100,16 +100,35 @@ class UfdrSource:
             raise ValueError("report.xml not found at the root of the UFDR file")
         self.project: dict = {}
         self.extractions: dict[str, dict] = {}
-        self.xml_device_info: list[tuple[str, str]] = []
+        self.xml_device_info: list[tuple[str, str, str | None]] = []   # (name, value, sourceExtraction)
         self.tagged_files_done = False
-        self._read_project()
+        self._read_header()
 
-    def _read_project(self) -> None:
-        """Attributes of the root <project> (reportVersion, id) without parsing the document."""
+    def _read_header(self) -> None:
+        """Root attributes (reportVersion, id), the extractions (<sourceExtractions>/<extractionInfo>) and the
+        'Device Info' metadata, all of which precede <taggedFiles> and <decodedData>; stops there.
+
+        A UFDR can hold several extractions, e.g. a phone and its SIM card. Models and tagged files name theirs
+        in the attribute extractionId, Device Info items in sourceExtraction (checked 2026-12-21 against IPED
+        UfedXmlReader.java and sauce.py; extractionId on tagged files is read by IPED, not seen in a real sample)."""
+        depth = 0
         with self.zip.open("report.xml") as raw:
-            for _event, el in iterparse(raw, events=("start",)):
-                self.project = dict(el.attrib)
-                break
+            for event, el in iterparse(raw, events=("start", "end")):
+                tag = local(el.tag)
+                if event == "start":
+                    depth += 1
+                    if depth == 1:
+                        self.project = dict(el.attrib)
+                    elif depth == 2 and tag in ("taggedFiles", "decodedData"):
+                        break
+                    continue
+                depth -= 1
+                if tag == "extractionInfo":
+                    self.extractions[el.get("id")] = dict(el.attrib)
+                elif tag == "metadata" and depth == 1 and el.get("section") == "Device Info":
+                    self.xml_device_info = [(i.get("name"), _text(i) or "", i.get("sourceExtraction"))
+                                            for i in el.iter() if local(i.tag) == "item"]
+                    el.clear()
 
     def open_member(self, local_path: str):
         """Content of a file by its 'Local Path' (backslashes or slashes)."""
@@ -168,17 +187,18 @@ class UfdrSource:
                     chat["streamed"] = chat.get("streamed", 0) + 1
                     yield "message", to_model(el), chat
                     parent.remove(el)
-                elif tag == "extractionInfo":
-                    self.extractions[el.get("id")] = dict(el.attrib)
-                elif tag == "metadata" and depth == 1 and el.get("section") == "Device Info":
-                    self.xml_device_info = [(i.get("name"), _text(i) or "") for i in el.iter() if local(i.tag) == "item"]
-                    el.clear()
+                elif tag == "metadata" and depth == 1:
+                    el.clear()   # read by _read_header
 
-    def device_info(self) -> tuple[list[tuple[str, str]], str]:
-        """Device info entries and where they came from. reportVersion >= 8.5: DbData/database.db, read with
-        the built-in pg_dump reader (no PostgreSQL tools needed)."""
-        if "DbData/database.db" not in self.names:
-            return self.xml_device_info, "report.xml metadata section 'Device Info'"
+    def device_info(self) -> tuple[list[tuple[str, str, str | None]], str]:
+        """Device info entries (name, value, extraction id or None) and where they came from.
+
+        With one extraction and reportVersion >= 8.5: DbData/database.db, read with the built-in pg_dump reader
+        (no PostgreSQL tools needed). With several extractions: the report.xml Device Info items, because they
+        name their extraction; how the database's device schemas map to extractions is not verified."""
+        xml = (self.xml_device_info, "report.xml metadata section 'Device Info'")
+        if "DbData/database.db" not in self.names or len(self.extractions) > 1:
+            return xml
         device_id = json.loads(self.zip.read("DbData/database.json")).get("DeviceId")
         schema = f"device_{device_id}"
         with tempfile.TemporaryFile() as tmp:   # the dump reader seeks; ZIP members only stream
@@ -189,5 +209,6 @@ class UfdrSource:
             table = next((t for t in dump.tables(schema) if t["name"] == "DeviceInfoEntries"), None)
             if table is None:
                 return self.xml_device_info, f'DbData/database.db has no "{schema}"."DeviceInfoEntries"'
-            entries = [(r.get("EntryName") or "", r.get("EntryValue") or "") for r in dump.rows(table)]
+            only = next(iter(self.extractions), None)
+            entries = [(r.get("EntryName") or "", r.get("EntryValue") or "", only) for r in dump.rows(table)]
         return entries, f'DbData/database.db "{schema}"."DeviceInfoEntries"'
