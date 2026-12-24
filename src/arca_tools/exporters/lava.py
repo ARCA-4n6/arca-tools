@@ -114,7 +114,7 @@ CONVERSATION_VIEW = {"conversationDiscriminatorColumn": "Thread ID", "conversati
                      "textColumn": "Message", "directionColumn": "Direction", "directionSentValue": "outgoing",
                      "timeColumn": "Timestamp", "senderColumn": "Sender", "sentMessageLabelColumn": "Sender",
                      "mediaColumn": "Media"}
-TIME_PREFERENCE = ["message", "sent", "received", "start", "x-ufed.timestamp", "recorded", "visited", "last_visited",
+TIME_PREFERENCE = ["message", "sent", "received", "start", "recorded", "visited", "last_visited",
                    "occurred", "last_used", "created"]
 ALL_TYPES = ("message", "call", "contact", "location", "web_visit", "app_usage", "other", "media", "event",
              "log_entry", "finding")
@@ -129,12 +129,13 @@ def unix(utc: str | None):
 
 
 def pick_time(times: list) -> tuple:
-    """(role, utc) of the time shown in LAVA: by TIME_PREFERENCE, else the first with a UTC value."""
+    """(role, utc) of the time shown in LAVA: by TIME_PREFERENCE, else the first with a UTC value and a common role,
+    else the first with a UTC value (an `x-` role; a common role always wins, arca-spec 8.6)."""
     by_role = {t[0]: t[1] for t in times if t[1]}
     for role in TIME_PREFERENCE:
         if role in by_role:
             return role, by_role[role]
-    return next(((r, u) for r, u in by_role.items()), (None, None))
+    return next(((r, u) for r, u in sorted(by_role.items(), key=lambda i: i[0].startswith("x-"))), (None, None))
 
 
 def hms(seconds) -> str | None:
@@ -452,7 +453,7 @@ def export(pkg_path: Path, out: Path, types=ALL_TYPES, media: bool = True,
     def do_other(r):
         """Records of type other, and of every type without its own table (one artifact per source artifact)."""
         a = r["attrs"]
-        src = a.get("source_artifact") or a.get("x-ufed.model_type") or r["type"]
+        src = a.get("source_artifact") or r["type"]
         table_for("other", src, f"ARCA {src}", OTHER_COLS)
         role, utc = pick_time(r["times"])
         add(f"other:{src}", [unix(utc), role, json.dumps(r["times"], ensure_ascii=False),
