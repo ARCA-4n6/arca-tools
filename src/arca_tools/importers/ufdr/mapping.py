@@ -36,6 +36,11 @@ location
 Chat -> one `other` record for the chat itself (participants, times), its messages as above.
 everything else -> other, with every TimeStamp field as a time with role x-ufed.<field name in lowercase>.
 
+message kind: text if Body, else media if a file is stored, else location if the model has a Position (shared
+location), else contact if it has SharedContacts. A record that still breaks a minimum rule of its type (e.g. a
+message without text whose attachment is not in the UFDR, a call without TimeStamp) is kept as `other` by the
+importer (arca_tools.importers.common).
+
 Timestamps: encoding iso8601, raw = the text as stored, utc computed here from the offset in the text
 (spec 6.3 says the host computes it; this importer plays both roles).
 """
@@ -164,8 +169,13 @@ class Mapper:
             thread = {"id": f(m, "ChatId"), "label": None, "is_group": None}
         source = f(m, "Source") or (chat or {}).get("fields", {}).get("Source")
         status = f(m, "Status")
+        kind = "text" if body else ("media" if files else None)
+        if kind is None and m.get("models", {}).get("Position"):
+            kind = "location"   # a shared location: the model carries a Position and nothing else to show
+        elif kind is None and m.get("multi_models", {}).get("SharedContacts"):
+            kind = "contact"
         attrs = {"direction": direction, "service": source.lower() if source else None,
-                 "kind": "text" if body else ("media" if files else None), "thread": thread,
+                 "kind": kind, "thread": thread,
                  "source_message_id": f(m, "Identifier"),
                  "status": MSG_STATUS.get((status or "").lower(), "unknown" if status else None),
                  "deleted": deleted(m), "subject": f(m, "Subject"),

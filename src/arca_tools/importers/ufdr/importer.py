@@ -27,6 +27,7 @@ import time
 from pathlib import Path
 
 from arca_tools.writer import PackageWriter, sha256_file
+from arca_tools.importers.common import checked
 from arca_tools.importers.ufdr.mapping import PLUGIN, Mapper, tstamp
 from arca_tools.importers.ufdr.reader import UfdrSource
 
@@ -186,6 +187,7 @@ def import_ufdr(ufdr: Path, out: Path, schemas: Path, files: str = "all", valida
 
         mapper = Mapper(resolve)
         counts = {}
+        demoted: dict[str, int] = {}
         last = time.time()
         for kind, item, ctx in src.events():
             if kind == "file":
@@ -208,6 +210,7 @@ def import_ufdr(ufdr: Path, out: Path, schemas: Path, files: str = "all", valida
                 deferred.write(json.dumps([kind, item, ctx and {"attrs": ctx["attrs"], "fields": ctx["fields"]}]) + "\n")
                 continue
             for rec in recs:
+                rec = checked(rec, demoted)
                 w.add_record(rec)
                 counts[rec["type"]] = counts.get(rec["type"], 0) + 1
             if time.time() - last > 10:
@@ -218,8 +221,11 @@ def import_ufdr(ufdr: Path, out: Path, schemas: Path, files: str = "all", valida
             for line in fh:
                 kind, item, ctx = json.loads(line)
                 for rec in mapper.records(kind, item, ctx):
+                    rec = checked(rec, demoted)
                     w.add_record(rec)
                     counts[rec["type"]] = counts.get(rec["type"], 0) + 1
+        for reason, n in sorted(demoted.items()):
+            w.log("warning", f"{n} record(s) kept as other: {reason}")
         for msg in mapper.warnings[:1000]:
             w.log("warning", msg)
         if len(mapper.warnings) > 1000:
@@ -229,7 +235,7 @@ def import_ufdr(ufdr: Path, out: Path, schemas: Path, files: str = "all", valida
         t_commit = time.time()
     stats.update(device=device_id, extractions=len(src.extractions))
     stats.update(records=w.n_records, rejected=w.n_rejected, files_stored=w.n_files, mapped_by_type=counts,
-                 report_version=src.project.get("reportVersion"))
+                 kept_as_other=demoted, report_version=src.project.get("reportVersion"))
     stats["commit_s"] = round(time.time() - t_commit, 1)
     stats["total_s"] = round(time.time() - t0, 1)
     return stats

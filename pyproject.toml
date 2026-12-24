@@ -13,6 +13,7 @@ dependencies = ["arca-validate"]   # from arca-spec (tools/arca_validate); not o
 
 [project.scripts]
 arca-import-ufdr = "arca_tools.importers.ufdr.importer:main"
+arca-import-lava = "arca_tools.importers.lava.importer:main"
 arca-export-lava = "arca_tools.exporters.lava:main"
 
 [tool.setuptools.packages.find]

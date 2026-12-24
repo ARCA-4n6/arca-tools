@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """ARCA v0.1 package -> LAVA output folder (_lava_artifacts.db, _lava_data.lava, media/), LAVA schema v2.
 
-Usage: arca-export-lava <package.arca> <out folder> [--types message,call,contact,location,other]
+Usage: arca-export-lava <package.arca> <out folder> [--types message,call,contact,location,web_visit,...]
                              [--no-media] [--no-file-list] [--operator NAME] [--target-description TEXT]
                              [--journal-writer WRITER_ID]
 
@@ -13,8 +13,9 @@ appended to the package journal as an export.done event; otherwise the package i
 The package is opened read-only. Records are streamed from the containers (records*.jsonl) in one pass, so
 the optional position index index.sqlite is not needed; file content is found through the ZIP central
 directory. Exported are records, not raw device files: one LAVA artifact per record type (messages: one per service,
-other: one per source artifact). Every row carries the ARCA record id, the tool and the locator, so a row
-in LAVA can be traced back to the package and from there to the original input.
+or per source artifact if the record has no service; other and types without their own table: one per source
+artifact). Every row carries the ARCA record id, the tool and the locator, so a row in LAVA can be traced back to
+the package and from there to the original input. Every row also has a Media column with the files of its record.
 
 LAVA structure written as the LEAPPs write it (checked 2026-12-21 against ALEAPP scripts/lavafuncs.py and
 scripts/ilapfuncs.py, commit 760b7a2):
@@ -88,17 +89,25 @@ PROVENANCE_COLS = ["Device", "Source Tool", "Source Locator", "ARCA Record ID"]
 MESSAGE_COLS = [("Timestamp", "datetime"), "Time Role", "Direction", "Sender", "Sender Name", "Recipients", "Message",
                 "Thread ID", "Thread", "Status", ("Read", "datetime"), "Deleted", ("Media", "media"), "Service"]
 CALL_COLS = [("Timestamp", "datetime"), "Time Role", "Direction", "Number", "Name", "Duration", "Status", "Media Type",
-             "Service", "Deleted"]
+             "Service", "Deleted", "Text", ("Media", "media")]
 CONTACT_COLS = ["Name", "Phone Numbers", "E-Mail Addresses", "Other Identifiers", ("Created", "datetime"),
-                ("Modified", "datetime"), "Account", "Deleted"]
+                ("Modified", "datetime"), "Account", "Deleted", ("Media", "media")]
 LOCATION_COLS = [("Timestamp", "datetime"), "Time Role", ("Latitude", "latitude"), ("Longitude", "longitude"), "Label",
-                 "Deleted", "Attributes"]
-OTHER_COLS = [("Timestamp", "datetime"), "Time Role", "All Times", "Attributes", "Raw"]
+                 "Deleted", "Attributes", ("Media", "media")]
+WEB_COLS = [("Timestamp", "datetime"), "Time Role", "URL", "Title", "Scope", "Browser", "Visit Count", "Typed Count",
+            "Typed", "Hidden", "Transition", "Duration", "From URL", "Deleted", "Attributes", ("Media", "media")]
+APP_USAGE_COLS = [("Timestamp", "datetime"), "Time Role", "App", "App Name", "Activity", "Activity As Stored",
+                  "Duration", "Launch Count", "Period", "Component", "User", "Deleted", "Attributes",
+                  ("Media", "media")]
+OTHER_COLS = [("Timestamp", "datetime"), "Time Role", "All Times", "Attributes", "Raw", ("Media", "media")]
 CONVERSATION_VIEW = {"conversationDiscriminatorColumn": "Thread ID", "conversationLabelColumn": "Thread",
                      "textColumn": "Message", "directionColumn": "Direction", "directionSentValue": "outgoing",
                      "timeColumn": "Timestamp", "senderColumn": "Sender", "sentMessageLabelColumn": "Sender",
                      "mediaColumn": "Media"}
-TIME_PREFERENCE = ["message", "sent", "received", "start", "x-ufed.timestamp", "recorded", "visited", "created"]
+TIME_PREFERENCE = ["message", "sent", "received", "start", "x-ufed.timestamp", "recorded", "visited", "last_visited",
+                   "occurred", "last_used", "created"]
+ALL_TYPES = ("message", "call", "contact", "location", "web_visit", "app_usage", "other", "media", "event",
+             "log_entry", "finding")
 
 
 def unix(utc: str | None):
@@ -292,7 +301,7 @@ def flat(rec: dict, pkg: "ArcaPackage") -> dict:
             "files": [(f.get("sha256"), f.get("role")) for f in rec.get("files") or ()]}
 
 
-def export(pkg_path: Path, out: Path, types=("message", "call", "contact", "location", "other"), media: bool = True,
+def export(pkg_path: Path, out: Path, types=ALL_TYPES, media: bool = True,
            file_list: bool = True, progress=print, operator: str | None = None, target_description: str | None = None,
            journal_writer: str | None = None) -> dict:
     t0 = time.time()
@@ -305,7 +314,7 @@ def export(pkg_path: Path, out: Path, types=("message", "call", "contact", "loca
     tables: dict[str, tuple[str, list[str], str]] = {}
     stats = {"media_files": 0, "media_bytes": 0}
     category_of = {"message": "Messages", "call": "Call Logs", "contact": "Contacts", "location": "Locations",
-                   "other": "Other (ARCA)"}
+                   "web_visit": "Web History", "app_usage": "App Usage", "other": "Other (ARCA)"}
 
     def table_for(rtype: str, key: str, title: str, columns: list, views=None):
         k = f"{rtype}:{key}"
@@ -316,7 +325,12 @@ def export(pkg_path: Path, out: Path, types=("message", "call", "contact", "loca
             tables[k] = (t, cols, category_of[rtype])
         return tables[k]
 
-    def media_ref(sha: str, artifact_name: str) -> str | None:
+    def media_cell(r: dict, artifact_name: str, rtype: str):
+        """LAVA media cell for all files of a record: one reference id, or a JSON list of ids."""
+        refs = [x for x in (media_ref(sha, artifact_name, f"arca_{rtype}") for sha, _role in r["files"]) if x]
+        return (refs[0] if len(refs) == 1 else json.dumps(refs)) if refs else None
+
+    def media_ref(sha: str, artifact_name: str, module: str = "arca_message") -> str | None:
         if not media:
             return None
         name, src_path, mime, created, modified = names.first(sha) or (sha, None, None, None, None)
@@ -345,7 +359,7 @@ def export(pkg_path: Path, out: Path, types=("message", "call", "contact", "loca
         trail.file(sha)
         ref = hashlib.sha1(f"{media_id}-{artifact_name}-{name}".encode()).hexdigest()
         lw.db.execute("INSERT OR IGNORE INTO _lava_media_references VALUES (?,?,?,?,?)",
-                      (ref, media_id, "arca_message", artifact_name, name))
+                      (ref, media_id, module, artifact_name, name))
         return ref
 
     def prov(r):
@@ -360,9 +374,14 @@ def export(pkg_path: Path, out: Path, types=("message", "call", "contact", "loca
         if len(buffers[k]) >= 5000:
             lw.insert(t, len(cols), buffers.pop(k))
 
+    def x_attrs(a: dict) -> str | None:
+        x = {k: v for k, v in a.items() if k.startswith("x-")}
+        return json.dumps(x, ensure_ascii=False) if x else None
+
     def do_message(r):
         a = r["attrs"]
-        service = a.get("service") or "unknown"
+        # one artifact per service; without a service (e.g. from LAVA) one per source artifact
+        service = a.get("service") or a.get("source_artifact") or "unknown"
         k = f"message:{service}"
         name = f"ARCA Messages - {service}"
         table_for("message", service, name, MESSAGE_COLS, {"conversation": CONVERSATION_VIEW})
@@ -370,12 +389,10 @@ def export(pkg_path: Path, out: Path, types=("message", "call", "contact", "loca
         read = next((u for ro, u in r["times"] if ro == "read"), None)
         frm = next((p for p in r["parties"] if p[0] == "from"), None)
         to = [p[1] for p in r["parties"] if p[0] == "to"]
-        refs = [x for x in (media_ref(sha, name) for sha, _role in r["files"]) if x]
         thread = a.get("thread") or {}
         add(k, [unix(utc), role, a.get("direction"), frm[1] if frm else None, frm[2] if frm else None,
                 ", ".join(to) or None, r["text"], thread.get("id"), thread.get("label"), a.get("status"),
-                unix(read), a.get("deleted"), (refs[0] if len(refs) == 1 else json.dumps(refs)) if refs else None,
-                a.get("service")] + prov(r))
+                unix(read), a.get("deleted"), media_cell(r, name, "message"), a.get("service")] + prov(r))
 
     def do_call(r):
         a = r["attrs"]
@@ -384,7 +401,7 @@ def export(pkg_path: Path, out: Path, types=("message", "call", "contact", "loca
         other = next((p for p in r["parties"] if not p[3]), None) or (r["parties"][0] if r["parties"] else None)
         add("call:", [unix(utc), role, a.get("direction"), other[1] if other else None, other[2] if other else None,
                       hms(a.get("duration_s")), a.get("status"), a.get("media"), a.get("service"),
-                      a.get("deleted")] + prov(r))
+                      a.get("deleted"), r["text"], media_cell(r, "ARCA Calls", "call")] + prov(r))
 
     def do_contact(r):
         a = r["attrs"]
@@ -393,27 +410,48 @@ def export(pkg_path: Path, out: Path, types=("message", "call", "contact", "loca
         ids = lambda kinds: ", ".join(p[1] for p in r["parties"] if p[0] == "contact" and p[4] in kinds) or None
         add("contact:", [a.get("name"), ids({"phone"}), ids({"email"}), ids({"user_id", "handle", "name", "other"}),
                          unix(times.get("created")), unix(times.get("modified")), a.get("account"),
-                         a.get("deleted")] + prov(r))
+                         a.get("deleted"), media_cell(r, "ARCA Contacts", "contact")] + prov(r))
 
     def do_location(r):
         a = r["attrs"]
         table_for("location", "", "ARCA Locations", LOCATION_COLS)
         role, utc = pick_time(r["times"])
         add("location:", [unix(utc), role, a.get("latitude"), a.get("longitude"), a.get("label"), a.get("deleted"),
-                          json.dumps({k: v for k, v in a.items() if k.startswith("x-")}, ensure_ascii=False)]
-            + prov(r))
+                          json.dumps({k: v for k, v in a.items() if k.startswith("x-")}, ensure_ascii=False),
+                          media_cell(r, "ARCA Locations", "location")] + prov(r))
+
+    def do_web(r):
+        a = r["attrs"]
+        table_for("web_visit", "", "ARCA Web History", WEB_COLS)
+        role, utc = pick_time(r["times"])
+        add("web_visit:", [unix(utc), role, a.get("url"), a.get("title"), a.get("scope"), a.get("browser"),
+                           a.get("visit_count"), a.get("typed_count"), a.get("typed"), a.get("hidden"),
+                           a.get("transition"), a.get("duration_s"), a.get("from_url"), a.get("deleted"),
+                           x_attrs(a), media_cell(r, "ARCA Web History", "web_visit")] + prov(r))
+
+    def do_app_usage(r):
+        a = r["attrs"]
+        table_for("app_usage", "", "ARCA App Usage", APP_USAGE_COLS)
+        role, utc = pick_time(r["times"])
+        add("app_usage:", [unix(utc), role, a.get("app"), a.get("app_name"), a.get("activity"),
+                           a.get("activity_as_stored"), a.get("duration_s"), a.get("launch_count"), a.get("period"),
+                           a.get("component"), a.get("user"), a.get("deleted"), x_attrs(a),
+                           media_cell(r, "ARCA App Usage", "app_usage")] + prov(r))
 
     def do_other(r):
+        """Records of type other, and of every type without its own table (one artifact per source artifact)."""
         a = r["attrs"]
-        src = a.get("source_artifact") or a.get("x-ufed.model_type") or "other"
+        src = a.get("source_artifact") or a.get("x-ufed.model_type") or r["type"]
         table_for("other", src, f"ARCA {src}", OTHER_COLS)
         role, utc = pick_time(r["times"])
         add(f"other:{src}", [unix(utc), role, json.dumps(r["times"], ensure_ascii=False),
                              json.dumps(a, ensure_ascii=False),
-                             json.dumps(r["raw"], ensure_ascii=False, sort_keys=True)] + prov(r))
+                             json.dumps(r["raw"], ensure_ascii=False, sort_keys=True),
+                             media_cell(r, f"ARCA {src}", "other")] + prov(r))
 
     handlers = {"message": do_message, "call": do_call, "contact": do_contact, "location": do_location,
-                "other": do_other}
+                "web_visit": do_web, "app_usage": do_app_usage, "other": do_other,
+                "media": do_other, "event": do_other, "log_entry": do_other, "finding": do_other}
     handlers = {t: h for t, h in handlers.items() if t in types}
     skipped: dict[str, int] = {}
     for rec in pkg.records():   # one pass over all containers
@@ -548,7 +586,9 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="ARCA package -> LAVA output folder")
     ap.add_argument("package", type=Path)
     ap.add_argument("out", type=Path)
-    ap.add_argument("--types", default="message,call,contact,location,other")
+    ap.add_argument("--types", default=",".join(ALL_TYPES),
+                    help="record types to export; types without their own table go to one artifact per source "
+                         "artifact, like other")
     ap.add_argument("--no-media", action="store_true")
     ap.add_argument("--no-file-list", action="store_true")
     ap.add_argument("--operator", help="who exports; goes into the export receipt")

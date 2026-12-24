@@ -21,3 +21,15 @@
 - LAVA export writes an export receipt (`arca-export-receipt.json`, `arca-export-records.txt`); `--journal-writer`
   appends it to the package journal as `export.done`.
 - Synthetic UFDR generator: `--sim` (second extraction) and `--unassigned`.
+- Importer LAVA → ARCA (`arca-import-lava`): streaming and read-only, refuses a database with a non-empty `-wal`
+  file; conversation views → `message`, own mapping for calls, contacts, web history, app usage and locations,
+  everything else → `other`; unparsed `datetime` text and `date` columns kept without UTC; rows written once per
+  attachment merged. Checked on ALEAPP 2026.5.2-dev output, LAVA schema version 2.
+- Synthetic LAVA generator (`tools/make_synthetic_lava.py`) and tests.
+- Both importers keep an item that breaks a minimum rule of its record type as `other`
+  (`x-arca-tools.intended_type`, `x-arca-tools.not_mapped_because`) instead of writing an invalid record.
+- UFDR: a message with only a Position is a shared location (`kind` location), one with only shared contacts has
+  `kind` contact.
+- LAVA export: `web_visit` and `app_usage` get their own artifacts, the remaining types go to one artifact per source
+  artifact; every artifact has a Media column with the files of its records (before, only message attachments were
+  exported); messages without a service are split by source artifact.

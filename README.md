@@ -14,8 +14,12 @@ uses them. All test data is synthetic.
 | `arca_tools/importers/ufdr/pgdump.py` | Reader for pg_dump custom-format archives, standard library only (from `sauce.py` in kalink0/useful_scripts, CC0). Means no `pg_restore` is needed on airgapped systems. |
 | `arca_tools/importers/ufdr/mapping.py` | UFED models → ARCA records. Works only on generic model dicts, so a future database reader can replace the XML reader without changing the mapping. |
 | `arca_tools/importers/ufdr/importer.py` | CLI: UFDR → ARCA package. |
+| `arca_tools/importers/lava/mapping.py` | LAVA rows → ARCA records: conversation views → `message`, a documented table for calls, contacts, web history, app usage and locations, everything else → `other`. |
+| `arca_tools/importers/lava/importer.py` | CLI: LAVA folder (output of iLEAPP, ALEAPP and the other LEAPPs) → ARCA package. |
+| `arca_tools/importers/common.py` | Minimum rules shared by the importers (see Mapping). |
 | `arca_tools/exporters/lava.py` | CLI: ARCA package → LAVA folder (`_lava_artifacts.db`, `_lava_data.lava`, `media/`). |
 | `tools/make_synthetic_ufdr.py` | Writes synthetic UFDR files for tests and load measurements. |
+| `tools/make_synthetic_lava.py` | Writes a synthetic LAVA folder with the forms seen in real ALEAPP output. |
 | `tests/` | End-to-end tests (pytest). |
 
 ## Use
@@ -30,8 +34,10 @@ pip install -r <arca-spec>/requirements.txt <arca-spec>
 pip install -e . -r requirements-dev.txt
 arca-import-ufdr case.ufdr case.arca --schemas <arca-spec>/schemas/0.1 [--validate] [--no-index] [--workers N]
                  [--files all|referenced]
+arca-import-lava <LAVA folder> case.arca --schemas <arca-spec>/schemas/0.1 [--validate] [--no-index]
+                 [--files all|referenced] [--device-label TEXT] [--evidence-ref REF]
 arca-validate --full --schemas <arca-spec>/schemas case.arca
-arca-export-lava case.arca case_lava [--operator NAME] [--journal-writer WRITER_ID]
+arca-export-lava case.arca case_lava [--operator NAME] [--journal-writer WRITER_ID] [--types ...]
 ARCA_SPEC=<arca-spec> python -m pytest
 ```
 
@@ -72,9 +78,40 @@ Assumptions in the synthetic generator: the wrapper elements `<accessInfo>`, `<m
 `<sourceExtractions>`, value enumerations such as `Direction`, and stored versus deflated ZIP entries. The
 importer does not depend on the wrapper elements; it finds `<timestamp>` and `<item>` anywhere below a `<file>`.
 
+## LAVA import
+
+A LAVA folder is the output of one LEAPP run over one input, so it is one device; the LEAPP writes no device
+identifiers into LAVA. `_lava_artifacts.db` is opened read-only (`mode=ro&immutable=1`), and the folder is refused
+if a non-empty `-wal` file lies next to it. Rows are streamed table by table; media are stored byte-identical. The
+rules are in the docstring of `src/arca_tools/importers/lava/mapping.py`. In short:
+
+- Artifacts with a conversation view → `message`. The time of the view gets the role `message`. Direction: the
+  view's sent value → outgoing, `Incoming`/`Received` → incoming, everything else (empty, `0`, `3`, ...) → unknown;
+  the stored value is kept as `x-lava.direction`. Rows that the LEAPP writes once per attachment are merged into one
+  message (listed per artifact).
+- Calls (`get_calllog`, call type from the Android call log type), contacts, Chromium and Firefox web history,
+  usage stats (`app_usage`) and three location artifacts have their own mapping; everything else → `other`.
+- Every `datetime` column is a time (role `x-lava.<column>` unless the mapping names one). A value the LEAPP could
+  not parse stays text (`x-lava.text`, no UTC); `date` columns are not turned into midnight UTC.
+- Every row is kept complete in `raw`.
+
+## Sources checked for the LAVA format (2026-12-24)
+
+- ALEAPP `scripts/lavafuncs.py`, commit e3943c8: column types, `datetime` as Unix seconds UTC or unparsed text,
+  `date` as `YYYY-MM-DD`, media references.
+- Real output of ALEAPP 2026.5.2-dev, LAVA schema version 2: table and column names, value lists of the mapped
+  columns, one row per attachment in the MMS and Google Messages artifacts, direction values per conversation view.
+  The ALEAPP source of the single artifacts was not checked.
+- Android SDK documentation: `CallLog.Calls.TYPE` and `UsageEvents.Event` constants.
+
 ## Mapping
 
-The rules and their reasons are in the docstring of `src/arca_tools/importers/ufdr/mapping.py`. In short:
+Shared by both importers (`src/arca_tools/importers/common.py`): an item that fits a record type but breaks one of
+its minimum rules (e.g. a message without text whose attachment is not in the input, a call without time or party)
+is kept as `other`, with `x-arca-tools.intended_type` and `x-arca-tools.not_mapped_because`, instead of a record
+that `arca-validate` would reject. The importer logs how many records were kept that way and why.
+
+The UFDR rules and their reasons are in the docstring of `src/arca_tools/importers/ufdr/mapping.py`. In short:
 
 - Messages: `TimeStamp` gets the role `message`, because the model does not say whether it is the sent or
   received time. Direction comes from `IsPhoneOwner` of the `From` party, or `FromIsOwner`, otherwise `unknown`.
@@ -89,12 +126,16 @@ The rules and their reasons are in the docstring of `src/arca_tools/importers/uf
 ## LAVA export
 
 LAVA structure is taken from ALEAPP `scripts/lavafuncs.py` / `ilapfuncs.py` (commit 760b7a2). There is one
-artifact per record type, messages split by service, with a conversation view. Every row carries the tool,
-the locator and the ARCA record id. Booleans are written as `True`/`False`, the way lavafuncs stores them.
-Media go under `media/<sha1><ext>`, with `_lava_media_items` and `_lava_media_references` filled in.
+artifact per record type (message, call, contact, location, web_visit, app_usage), messages split by service (or
+by source artifact without a service), with a conversation view; `other` and the remaining types get one artifact
+per source artifact. Every row carries the tool, the locator, the ARCA record id and a Media column with the files
+of its record. Booleans are written as `True`/`False`, the way lavafuncs stores them. Media go under
+`media/<sha1><ext>`, with `_lava_media_items` and `_lava_media_references` filled in.
 
 Checked: the export can be read by the LAVA → ARCA example of arca-spec, which produces a valid package again,
-and the attachments stay byte-identical. Not checked: how the LAVA application itself shows the output.
+and the attachments stay byte-identical. On real ALEAPP output (2026.5.2-dev), LAVA → ARCA → LAVA keeps every row
+(found again by its locator), message text, message time and attachment hashes. Not checked: how the LAVA
+application itself shows the output.
 
 ## Performance notes (synthetic, 4 vCPU container, 15 GB RAM, SSD, 2026-12-21)
 
