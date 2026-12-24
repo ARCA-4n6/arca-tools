@@ -243,6 +243,20 @@ source artifact, with the main time, all times, text, parties and attributes. Ev
 of its record. Booleans are written as `True`/`False`, the way lavafuncs stores them. Media go under
 `media/<sha1><ext>`, with `_lava_media_items` and `_lava_media_references` filled in.
 
+The conversation name LAVA shows (`conversationLabelColumn`) is the column `Conversation`. It is **derived** by the
+exporter, not taken from the source: most chats have no name (real UFDR, 2026-12-24: 16 of 271 chats). It is
+the same on every row of a thread and built from common fields only (arca-spec 8.6), never from `x-` fields or `raw`:
+
+1. the thread label (`thread.label`), if there is one;
+2. else the names of all distinct parties of all messages of the thread that are not the owner, the name before
+   the identifier (parties with a name first, each group sorted); more than three: the first three plus `+N`.
+   The owner is a party with `is_self` true in at least one message of the thread. A party whose `is_self` is
+   null is listed: the owner is not guessed (LAVA input never says who the owner is);
+3. else the thread id.
+
+The column `Thread` keeps the thread label exactly as delivered, row by row. A LAVA folder written by this
+exporter and imported again therefore gets the derived name as its thread label.
+
 Checked: the export can be read by the LAVA → ARCA example of arca-spec, which produces a valid package again,
 and the attachments stay byte-identical. On real ALEAPP output (2026.5.2-dev), LAVA → ARCA → LAVA keeps every row
 (found again by its locator), message text, message time and attachment hashes. Not checked: how the LAVA

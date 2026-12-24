@@ -18,6 +18,8 @@ types without their own table, such as event: one per source artifact, with the 
 and attrs as they are). Every row carries the ARCA record id, the tool and the locator, so a row in LAVA can be
 traced back to the package and from there to the original input. Every row also has a Media column with the files of its record
 and a Missing Files column listing files the source named but did not deliver (missing_files, spec 5.2).
+The conversation view names conversations by the column Conversation, a label derived per thread (Conversations);
+the column Thread keeps the thread label as delivered.
 
 LAVA structure written as the LEAPPs write it (checked 2026-12-21 against ALEAPP scripts/lavafuncs.py and
 scripts/ilapfuncs.py, commit 760b7a2):
@@ -98,8 +100,8 @@ def missing_text(missing: list) -> str | None:
     return "\n".join(lines) or None
 
 MESSAGE_COLS = [("Timestamp", "datetime"), "Time Role", "Direction", "Sender", "Sender Name", "Recipients", "Cc", "Bcc",
-                "Subject", "Message", "Thread ID", "Thread", "Status", ("Read", "datetime"), "Deleted", ("Media", "media"),
-                "Service"]
+                "Subject", "Message", "Thread ID", "Thread", "Conversation", "Status", ("Read", "datetime"), "Deleted",
+                ("Media", "media"), "Service"]
 CALL_COLS = [("Timestamp", "datetime"), "Time Role", "Direction", "Number", "Name", "Duration", "Status", "Media Type",
              "Service", "Deleted", "Text", ("Media", "media")]
 CONTACT_COLS = ["Name", "Phone Numbers", "E-Mail Addresses", "Other Identifiers", ("Created", "datetime"),
@@ -113,7 +115,7 @@ APP_USAGE_COLS = [("Timestamp", "datetime"), "Time Role", "App", "App Name", "Ac
                   ("Media", "media")]
 OTHER_COLS = [("Timestamp", "datetime"), "Time Role", "All Times", "Text", "Parties", "Attributes", "Raw",
               ("Media", "media")]
-CONVERSATION_VIEW = {"conversationDiscriminatorColumn": "Thread ID", "conversationLabelColumn": "Thread",
+CONVERSATION_VIEW = {"conversationDiscriminatorColumn": "Thread ID", "conversationLabelColumn": "Conversation",
                      "textColumn": "Message", "directionColumn": "Direction", "directionSentValue": "outgoing",
                      "timeColumn": "Timestamp", "senderColumn": "Sender", "sentMessageLabelColumn": "Sender",
                      "mediaColumn": "Media"}
@@ -139,6 +141,66 @@ def pick_time(times: list) -> tuple:
         if role in by_role:
             return role, by_role[role]
     return next(((r, u) for r, u in sorted(by_role.items(), key=lambda i: i[0].startswith("x-"))), (None, None))
+
+
+def has_text(v) -> bool:
+    return v is not None and str(v).strip() != ""
+
+
+class Conversations:
+    """Derived conversation label per thread, the same on every row of the thread (column Conversation, the
+    conversationLabelColumn of the message artifacts). Only common fields are used (arca-spec 8.6): thread.id,
+    thread.label and the parties of all messages of the thread; never x- fields or raw.
+
+    Label: the thread label; else the names of all distinct parties of the thread that are not the owner, the
+    name before the identifier (parties with a name first, each group sorted), more than three as the first three
+    plus "+N"; else the thread id. Parties
+    are the same party if value_norm (else value) is equal; the owner is a party with is_self true in at least one
+    message of the thread. A party with is_self null (or false) everywhere is listed: who the owner is, is not
+    guessed. Sorting and taking the smallest of several labels or names keeps the label independent of record
+    order (the two UFDR routes do not read in the same order). The column Thread keeps the label as delivered."""
+
+    def __init__(self):
+        # (artifact key, thread id) -> (labels, {party key (value_norm, else value): [names, values, is_self true]})
+        self.threads: dict[tuple[str, str], tuple[set, dict]] = {}
+
+    def add(self, k: str, thread: dict, parties: list) -> None:
+        tid = thread.get("id")
+        if not tid:
+            return
+        labels, parts = self.threads.setdefault((k, tid), (set(), {}))
+        if has_text(thread.get("label")):
+            labels.add(thread["label"])
+        for _role, value, name, is_self, _kind, value_norm in parties:
+            if not has_text(value):
+                continue
+            p = parts.setdefault(value_norm or value, [set(), set(), False])
+            p[1].add(value)
+            if has_text(name):
+                p[0].add(name)
+            p[2] = p[2] or is_self is True
+
+    @staticmethod
+    def label(tid: str, labels: set, parts: dict) -> str:
+        if labels:
+            return min(labels)
+        shown = [s for _, s in sorted((not names, min(names or values))
+                                      for names, values, owner in parts.values() if not owner)]
+        if not shown:
+            return tid
+        return ", ".join(shown[:3]) + (f" +{len(shown) - 3}" if len(shown) > 3 else "")
+
+    def write(self, db: sqlite3.Connection, tables: dict) -> None:
+        """Fill the column Conversation of every message artifact, by Thread ID."""
+        if not self.threads:
+            return
+        db.execute("CREATE TEMP TABLE arca_conv (tbl TEXT, tid TEXT, label TEXT, PRIMARY KEY (tbl, tid))")
+        db.executemany("INSERT INTO arca_conv VALUES (?,?,?)",
+                       ((tables[k][0], tid, self.label(tid, *v)) for (k, tid), v in self.threads.items()))
+        for t in sorted({tables[k][0] for k, _ in self.threads}):
+            db.execute(f"UPDATE {q(t)} SET conversation = (SELECT label FROM arca_conv WHERE tbl = ? "
+                       f"AND tid = {q(t)}.thread_id) WHERE thread_id IS NOT NULL", (t,))
+        db.execute("DROP TABLE arca_conv")
 
 
 def hms(seconds) -> str | None:
@@ -309,8 +371,8 @@ def flat(rec: dict, pkg: "ArcaPackage") -> dict:
             "device": (f"{dev.get('label')} ({dev_id})" if dev.get("label") else dev_id), "text": rec.get("text"), "attrs": rec.get("attrs") or {},
             "raw": rec.get("raw"), "tool": prov.get("tool"),
             "locator": rec.get("locator"),
-            "parties": [(p.get("role"), p.get("value"), p.get("display_name"), p.get("is_self"), p.get("kind"))
-                        for p in rec.get("parties") or ()],
+            "parties": [(p.get("role"), p.get("value"), p.get("display_name"), p.get("is_self"), p.get("kind"),
+                         p.get("value_norm")) for p in rec.get("parties") or ()],
             "times": [(t.get("role"), t.get("utc")) for t in rec.get("times") or ()],
             "files": [(f.get("sha256"), f.get("role")) for f in rec.get("files") or ()],
             "missing_files": rec.get("missing_files") or []}
@@ -381,6 +443,7 @@ def export(pkg_path: Path, out: Path, types=ALL_TYPES, media: bool = True,
         return [missing_text(r["missing_files"]), r["device"], r["tool"], r["locator"], r["record_id"]]
 
     buffers: dict[str, list] = {}
+    conversations = Conversations()
 
     def add(k: str, row: list):
         t, cols, cat = tables[k]
@@ -405,9 +468,10 @@ def export(pkg_path: Path, out: Path, types=ALL_TYPES, media: bool = True,
         frm = next((p for p in r["parties"] if p[0] == "from"), None)
         to, cc, bcc = ([p[1] for p in r["parties"] if p[0] == prole] for prole in ("to", "cc", "bcc"))
         thread = a.get("thread") or {}
+        conversations.add(k, thread, r["parties"])   # Conversation is filled in at the end, per thread
         add(k, [unix(utc), role, a.get("direction"), frm[1] if frm else None, frm[2] if frm else None,
                 ", ".join(to) or None, ", ".join(cc) or None, ", ".join(bcc) or None, a.get("subject"),
-                r["text"], thread.get("id"), thread.get("label"), a.get("status"),
+                r["text"], thread.get("id"), thread.get("label"), None, a.get("status"),
                 unix(read), a.get("deleted"), media_cell(r, name, "message"), a.get("service")] + prov(r))
 
     def do_call(r):
@@ -482,6 +546,7 @@ def export(pkg_path: Path, out: Path, types=ALL_TYPES, media: bool = True,
     for k, rows in buffers.items():
         t, cols, _ = tables[k]
         lw.insert(t, len(cols), rows)
+    conversations.write(lw.db, tables)
     if file_list:   # every stored file name of the package, as the LEAPPs list the files they found
         lw.db.executemany("INSERT INTO _file_path_list(file_path, sha256, kind) VALUES (?,?,'file')", names.all_paths())
     lw.finish(counts)

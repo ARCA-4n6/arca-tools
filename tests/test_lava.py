@@ -257,3 +257,23 @@ def test_ufdr_attachments_without_content():
                                       "original_path": "/data/x.jpg", "mime": "image/jpeg"}]
     rec3 = checked(mapper.message(dict(m, models={}, multi_models={}), None))
     assert rec3["type"] == "message" and rec3["attrs"]["kind"] is None and "missing_files" not in rec3
+
+
+def test_conversation_label_roundtrip(arca_spec, tmp_path):
+    """LAVA -> ARCA -> LAVA: the conversation label is the thread label, else derived from the parties (LAVA has no
+    is_self, so the owner is never left out), else the thread id; the same on every row of a thread. The column
+    Thread keeps the label as delivered, row by row."""
+    from arca_tools.exporters.lava import export
+    from arca_tools.importers.lava.importer import import_lava
+    from test_ufdr_db import conversation_column
+    src = make_lava(tmp_path / "lava", "--conversations")
+    import_lava(src, tmp_path / "p.arca", arca_spec / "schemas" / "0.1", progress=lambda m: None)
+    export(tmp_path / "p.arca", tmp_path / "out", progress=lambda m: None)
+    assert conversation_column(tmp_path / "out", "ARCA Messages - Conversations - Messages") == {
+        "c1": {("Peer A", None)},                                      # outgoing row: sender replaced by LAVA
+        "c2": {("Synthetic Group", "Synthetic Group"), ("Synthetic Group", None)},
+        "c3": {("+99900000099, Peer D, Peer E +2", None)},             # no names in LAVA: identifiers, sorted
+        "c4": {("c4", None)}}
+    # owner unknown: the owner's number is the sender of the outgoing row and stays in the label
+    assert conversation_column(tmp_path / "out", "ARCA Messages - Chat - Messages") == {
+        "t1": {("+99900000001, +99900000002", None)}, "t2": {("user.one", None)}}

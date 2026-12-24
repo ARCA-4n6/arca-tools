@@ -5,7 +5,8 @@ Usage: python make_synthetic_ufdr.py <out.ufdr> [--chats N] [--messages-per-chat
                                      [--calls N] [--contacts N] [--locations N] [--filler-files N]
                                      [--filler-size BYTES] [--incomplete] [--sim] [--sd] [--case] [--no-device-info]
                                      [--unassigned] [--no-db] [--db-compression zstd] [--db-extras]
-                                     [--xml-duplicate] [--all-call-statuses] [--xml-device-info] [--seed N]
+                                     [--xml-duplicate] [--all-call-statuses] [--xml-device-info] [--core-types]
+                                     [--conversations] [--seed N]
 
 The same content is written twice, as in real UFDRs of reportVersion 8.5: into report.xml and into
 DbData/database.db (pg_dump custom format, written by tools/pgdump_writer.py, no PostgreSQL needed), with the same
@@ -26,6 +27,8 @@ Test cases (on request):
 --db-compression zstd: the dump announces zstd compression, which the standard library cannot read (fallback).
 --all-call-statuses: one call per known call status word plus one unknown word.
 --core-types: the model types that have a core type since ufdr-importer 0.3.0, incomplete ones included (core_types).
+--conversations: chats for the derived conversation label of the LAVA export: one-to-one and group without name,
+  group with name, owner not stated (no IsPhoneOwner), no parties at all (CONVERSATIONS).
 
 Phone numbers use the unassigned +999 prefix, addresses example.invalid.
 """
@@ -170,9 +173,12 @@ class Gen:
             self.db.add(table, row, types)
         return xml, mid
 
-    def party(self, table: str, parent: str, identifier: str, name: str | None, role: str | None, owner: bool) -> str:
+    def party(self, table: str, parent: str, identifier: str, name: str | None, role: str | None,
+              owner: bool | None) -> str:
+        """owner None: IsPhoneOwner is not written (the source does not say)."""
         fields = [("Identifier", "String", identifier)] + ([("Role", "PartyRole", role)] if role else []) + \
-                 [("Name", "String", name), ("IsPhoneOwner", "Boolean", "True" if owner else "False")]
+                 [("Name", "String", name)] + \
+                 ([("IsPhoneOwner", "Boolean", "True" if owner else "False")] if owner is not None else [])
         xml, _ = self.model(table, "Party", fields, "Unknown", db_extra={"ReferenceId": parent}, model_table=False)
         return xml
 
@@ -184,6 +190,60 @@ def png(payload: bytes) -> bytes:
     raw = b"\x00\x00\x00\x00"
     return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
             + chunk(b"tEXt", b"Comment\x00" + payload) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+
+
+CONVERSATIONS = [
+    # (chat Id field, ChatType, chat Name, parties [(identifier, name, IsPhoneOwner)], messages [(from, [to])])
+    # by party index; 0 is the owner where the chat has one
+    ("one-to-one-no-name@chat.example.invalid", "OneOnOne", None,
+     [("+999 0000000", None, True), ("+999 6000001", "Conv Peer A", False)], [(1, [0]), (0, [1])]),
+    ("group-named@chat.example.invalid", "Group", "Synthetic Group",
+     [("+999 0000000", None, True), ("+999 6000002", "Conv Peer B", False), ("+999 6000003", "Conv Peer C", False)],
+     [(1, [0, 2]), (0, [1, 2])]),
+    # five others, one without name: first three by name plus "+2"; Peer D only in the second message
+    ("group-no-name@chat.example.invalid", "Group", None,
+     [("+999 0000000", None, True), ("+999 6000014", "Conv Peer G", False), ("+999 6000011", "Conv Peer E", False),
+      ("+999 6000013", None, False), ("+999 6000012", "Conv Peer F", False), ("+999 6000010", "Conv Peer D", False)],
+     [(1, [0, 2, 3]), (4, [0, 1, 2, 3, 5]), (0, [1, 2, 3, 4])]),
+    # IsPhoneOwner not written for anyone: the owner's number stays in the label (not guessed)
+    ("owner-unknown@chat.example.invalid", "OneOnOne", None,
+     [("+999 0000000", None, None), ("+999 6000020", "Conv Peer H", None)], [(1, [0]), (0, [1])]),
+    ("no-parties@chat.example.invalid", "Unknown", None, [], [(None, []), (None, [])]),
+]
+
+
+def conversations(g: Gen, models: list, owner: str) -> None:
+    """Chats for the derived conversation label of the LAVA export (CONVERSATIONS), in report.xml and database.db."""
+    for c, (cid, ctype, name, parties, messages) in enumerate(CONVERSATIONS):
+        chat_id = g.uuid()
+        start = BASE_TIME + datetime.timedelta(days=20 + c)
+        msgs = []
+        for m, (frm, to) in enumerate(messages):
+            mid = g.uuid()
+            children = ""
+            if frm is not None:
+                ident, pname, own = parties[frm]
+                children += ('<modelField name="From" type="Party">'
+                             + g.party("InstantMessages_From", mid, ident, pname, "From", own) + "</modelField>")
+            if to:
+                children += ('<multiModelField name="To" type="Party">'
+                             + "".join(g.party("InstantMessages_To", mid, parties[i][0], parties[i][1], "To",
+                                               parties[i][2]) for i in to) + "</multiModelField>")
+            xml, _ = g.model("InstantMessages", "InstantMessage",
+                             [("Source", "String", "WhatsApp"), ("Body", "String", f"conversation {c} message {m}"),
+                              ("TimeStamp", "TimeStamp", start + datetime.timedelta(minutes=m)),
+                              ("Type", "InstantMessageType", "AppMessage")],
+                             mid=mid, db_extra={"ChatId": chat_id}, children=children)
+            msgs.append(xml)
+        parts = "".join(g.party("Chats_Participants", chat_id, ident, pname, None, own)
+                        for ident, pname, own in parties)
+        xml, _ = g.model("Chats", "Chat", [("Source", "String", "WhatsApp"), ("Id", "String", cid),
+                                           ("Name", "String", name), ("ChatType", "ChatType", ctype),
+                                           ("StartTime", "TimeStamp", start)], mid=chat_id,
+                         children='<multiModelField name="Participants" type="Party">' + parts + "</multiModelField>"
+                                  + '<multiModelField name="Messages" type="InstantMessage">' + "".join(msgs)
+                                  + "</multiModelField>")
+        models.append(("Chat", xml))
 
 
 def core_types(a, g: Gen, models: list, tagged, owner: str) -> None:
@@ -321,6 +381,9 @@ def main(argv=None) -> int:
     ap.add_argument("--core-types", action="store_true",
                     help="also write Email, VisitedPage, AppsUsageLog, ApplicationUsage, Notification, "
                          "DeviceConnectivity, SearchedItem, DeviceEvent and FileDownload models (see core_types)")
+    ap.add_argument("--conversations", action="store_true",
+                    help="also write chats without name, with and without owner, and without parties "
+                         "(CONVERSATIONS)")
     ap.add_argument("--seed", type=int, default=1)
     a = ap.parse_args(argv)
     if a.out.exists():
@@ -436,6 +499,8 @@ def main(argv=None) -> int:
                                   + '<multiModelField name="Messages" type="InstantMessage">' + "".join(msgs)
                                   + "</multiModelField>")
         models.append(("Chat", xml))
+    if a.conversations:
+        conversations(g, models, owner)
     if duplicate_xml:
         models.append(("InstantMessage", duplicate_xml))
 

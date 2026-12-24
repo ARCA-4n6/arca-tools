@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Write a synthetic LAVA output folder (LAVA schema v2, as ALEAPP writes it) for tests.
 
-Usage: python make_synthetic_lava.py <out folder> [--wal]
+Usage: python make_synthetic_lava.py <out folder> [--wal] [--conversations]
 
 All values are invented (+999 numbers, example.invalid addresses). The folder reproduces the forms seen in real
 ALEAPP output and in ALEAPP's smsmms.py and googleMessages.py: a conversation view with direction values Outgoing,
@@ -13,6 +13,8 @@ stats events and summaries (one without time, one without duration); a location 
 with a datetime column holding text the LEAPP could not parse, a date column, a phonenumber column, a media column
 with a JSON list of references, a media reference whose file is not in the folder and a blob column.
 --wal also writes a non-empty _lava_artifacts.db-wal file (the importer must refuse the folder).
+--conversations also writes a conversation view with a label column: one-to-one and group without name, a group
+whose name is on some rows only, a thread without any party (CONVERSATIONS_ARTIFACT).
 """
 from __future__ import annotations
 
@@ -113,6 +115,15 @@ ARTIFACTS = {
                  {"seen": "datetime", "day": "date", "number": "phonenumber", "pictures": "media"}),
     ],
 }
+
+
+# --conversations: a conversation view with a label column, filled only for some threads and rows
+CONVERSATIONS_ARTIFACT = artifact(
+    "get_conversations", "Conversations - Messages", "conversations",
+    ["timestamp", "conversation_id", "conversation_name", "sender", "message", "direction"], {"timestamp": "datetime"},
+    {"conversationDiscriminatorColumn": "conversation_id", "conversationLabelColumn": "conversation_name",
+     "textColumn": "message", "directionColumn": "direction", "directionSentValue": "Outgoing",
+     "timeColumn": "timestamp", "senderColumn": "sender", "sentMessageStaticLabel": "Local User"})
 
 
 def main(argv=None) -> int:
@@ -224,8 +235,25 @@ CREATE VIEW _lava_media_info AS SELECT lmr.id as 'media_ref_id', lmr.media_item_
             (T0 + 80, None, None, media("gone", pic(5), "Things", keep_file=False), None, "y"),   # file not in folder
         ],
     }
+    artifacts = {k: list(v) for k, v in ARTIFACTS.items()}
+    if "--conversations" in argv:
+        artifacts["Messaging"].append(CONVERSATIONS_ARTIFACT)
+        rows["get_conversations"] = [
+            (T0 + 40, "c1", None, "Peer A", "one-to-one without name", "Incoming"),
+            (T0 + 41, "c1", None, "Local", "the owner answers", "Outgoing"),     # sender replaced by the label
+            (T0 + 42, "c2", "Synthetic Group", "Peer B", "group with name", "Incoming"),
+            (T0 + 43, "c2", "Synthetic Group", "Peer C", "second member", "Incoming"),
+            (T0 + 44, "c2", None, "Local", "label on some rows only, as in real ALEAPP output", "Outgoing"),
+            (T0 + 45, "c3", None, "Peer G", "group without name", "Incoming"),
+            (T0 + 46, "c3", None, "Peer E", "two", "Incoming"),
+            (T0 + 47, "c3", None, "+99900000099", "three", "Incoming"),
+            (T0 + 48, "c3", None, "Peer D", "four", "Incoming"),
+            (T0 + 49, "c3", None, "Peer F", "five", "Incoming"),
+            (T0 + 50, "c3", None, "Peer E", "two again", "Incoming"),
+            (T0 + 51, "c4", None, None, "no party at all", "Incoming"),
+        ]
     meta_artifacts = {}
-    for category, arts in ARTIFACTS.items():
+    for category, arts in artifacts.items():
         for art in arts:
             cols = list(art["column_map"])
             types = {o["name"]: o["type"] for o in art.get("object_columns", [])}

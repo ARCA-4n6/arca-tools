@@ -182,3 +182,35 @@ def test_pg_array():
     assert pg_array('{"a,b","say \\"hi\\"",NULL,"NULL"}') == ["a,b", 'say "hi"', None, "NULL"]
     assert pg_array('{"back\\\\slash"}') == ["back\\slash"]
     assert pg_array("{{1,2},{3,4}}") is None and pg_array("plain") is None and pg_array('{"open}') is None
+
+
+def conversation_column(lava: Path, artifact: str) -> dict:
+    """{thread id: {(Conversation, Thread), ...}} of one message artifact of a LAVA export."""
+    meta = json.loads((lava / "_lava_data.lava").read_text())
+    art = next(a for arts in meta["artifacts"].values() for a in arts if a["name"] == artifact)
+    assert art["data_views"]["conversation"]["conversationLabelColumn"] == "conversation"
+    out = {}
+    with sqlite3.connect(lava / "_lava_artifacts.db") as db:
+        for tid, conv, thread in db.execute(f'SELECT thread_id, conversation, thread FROM "{art["tablename"]}"'):
+            out.setdefault(tid, set()).add((conv, thread))
+    return out
+
+
+def test_conversation_label_both_ways(arca_spec, tmp_path):
+    """The LAVA conversation label is derived when the chat has no name, the same on both routes and on every row
+    of a thread; the column Thread keeps the chat name as delivered."""
+    from arca_tools.exporters.lava import export
+    u = tmp_path / "c.ufdr"
+    make_ufdr(u, "--chats", "1", "--messages-per-chat", "2", "--conversations")
+    want = {"one-to-one-no-name@chat.example.invalid": {("Conv Peer A", None)},         # owner (IsPhoneOwner) left out
+            "group-named@chat.example.invalid": {("Synthetic Group", "Synthetic Group")},
+            # five others: named first, then the one without name; first three plus "+2"
+            "group-no-name@chat.example.invalid": {("Conv Peer D, Conv Peer E, Conv Peer F +2", None)},
+            # no IsPhoneOwner: the owner's number is not guessed away
+            "owner-unknown@chat.example.invalid": {("Conv Peer H, +999 0000000", None)},
+            "no-parties@chat.example.invalid": {("no-parties@chat.example.invalid", None)},
+            "+9991000000@chat.example.invalid": {("Synthetic Peer 0", "Synthetic Peer 0")}}
+    for s in ("xml", "db"):
+        imp(arca_spec, u, tmp_path / f"{s}.arca", s)
+        export(tmp_path / f"{s}.arca", tmp_path / f"{s}_lava", progress=lambda m: None)
+        assert conversation_column(tmp_path / f"{s}_lava", "ARCA Messages - whatsapp") == want, s
