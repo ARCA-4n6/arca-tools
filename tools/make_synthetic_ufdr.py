@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Write a synthetic Cellebrite UFDR file for tests and load measurements. All content is invented.
 
-Usage: python make_synthetic_ufdr.py <out.ufdr> [--chats N] [--messages-per-chat N] [--attachment-every N]
+Usage: python make_synthetic_ufdr.py <out.ufdr> [--chats N] [--messages-per-chat N] [--attachment-every N] [--incomplete]
                                      [--calls N] [--contacts N] [--locations N] [--filler-files N]
                                      [--filler-size BYTES] [--device-db] [--seed N]
 
@@ -153,6 +153,10 @@ def main(argv=None) -> int:
     ap.add_argument("--case", action="store_true", help="write <caseInformation> with case and evidence number")
     ap.add_argument("--no-device-info", action="store_true", help="write no Device Info section (e.g. a memory card)")
     ap.add_argument("--unassigned", action="store_true", help="write the last contact without extractionId")
+    ap.add_argument("--incomplete", action="store_true",
+                    help="also write incomplete items as seen in real UFDRs: messages without body whose attachment "
+                         "is a tagged file without content, has only a URL, or is absent; a call without TimeStamp "
+                         "and parties; a contact without name and entries; a location without TimeStamp")
     ap.add_argument("--seed", type=int, default=1)
     a = ap.parse_args(argv)
     if a.out.exists():
@@ -273,6 +277,31 @@ def main(argv=None) -> int:
                     + f'<model {ids.attrs("Coordinate")}>' + field("Latitude", "Double", f"{50 + (i % 1000) / 1000:.6f}")
                     + field("Longitude", "Double", f"{8 + (i % 997) / 1000:.6f}") + "</model></modelField>"
                     + field("GpsHorizontalAccuracy", "Double", "12.5") + "</model>")
+            if a.incomplete:
+                when = BASE_TIME + datetime.timedelta(days=30)
+                fid, local = tagged("Image", "missing.jpg", "/data/media/0/DCIM/missing.jpg", b"\xff\xd8\xff", when)
+                payloads.pop()   # listed in taggedFiles, content not in the ZIP
+                no_content = (f'<model {ids.attrs("Attachment", extra=f" file_id={quoteattr(fid)}")}>'
+                              + field("Filename", "String", "missing.jpg")
+                              + field("ContentType", "String", "image/jpeg") + "</model>")
+                url_only = (f'<model {ids.attrs("Attachment")}>'
+                            + field("URL", "String", "https://example.invalid/shared/item") + "</model>")
+                for i, (att, state) in enumerate(((no_content, "Intact"), (url_only, "Intact"), ("", "Deleted"))):
+                    add("InstantMessage",
+                        f'<model {ids.attrs("InstantMessage", state)}>' + field("Source", "String", "WhatsApp")
+                        + '<modelField name="From" type="Party">' + party(ids, "+999 4000000", None, "From", False)
+                        + "</modelField>"
+                        + field("TimeStamp", "TimeStamp", when + datetime.timedelta(minutes=i))
+                        + f'<multiModelField name="Attachments" type="Attachment">{att}</multiModelField>'
+                        + field("Type", "InstantMessageType", "AppMessage") + "</model>")
+                add("Call", f'<model {ids.attrs("Call")}>' + field("Source", "String", "Synthetic VoIP")
+                    + field("Direction", "CallDirection", "Incoming") + "</model>")
+                add("Contact", f'<model {ids.attrs("Contact")}>' + field("Source", "String", "Phone") + "</model>")
+                add("Location",
+                    f'<model {ids.attrs("Location")}>' + field("Source", "String", "Google Maps")
+                    + '<modelField name="Position" type="Coordinate">'
+                    + f'<model {ids.attrs("Coordinate")}>' + field("Latitude", "Double", "50.5")
+                    + field("Longitude", "Double", "8.5") + "</model></modelField></model>")
             if _Type.current:
                 mf.write("</modelType>\n")
         n_attach = len(payloads)

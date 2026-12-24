@@ -26,7 +26,7 @@ import time
 from pathlib import Path
 
 from arca_tools.importers.common import checked
-from arca_tools.importers.lava.mapping import MERGE_ATTACHMENT_ROWS, PLUGIN, Artifact, Mapper, tstamp
+from arca_tools.importers.lava.mapping import PLUGIN, Artifact, Mapper, part_key, tstamp
 from arca_tools.writer import PackageWriter, sha256_file
 
 HOST = {"name": "lava-importer (standalone host)", "version": "0.1.0"}
@@ -62,24 +62,34 @@ class LavaSource:
                 yield Artifact(category, art)
 
     def rows(self, a: Artifact):
-        """Rows in table order as dicts with _rowid. Rows of one message are grouped for MERGE_ATTACHMENT_ROWS."""
+        """Rows in table order as dicts with _rowid. Adjacent MMS part rows of one message come as one group
+        (mapping.part_key); every other row comes alone."""
         cur = self.db.execute(f'SELECT rowid AS _rowid, * FROM "{a.table.replace(chr(34), chr(34) * 2)}" ORDER BY rowid')
         names = [d[0] for d in cur.description]
-        ignore = MERGE_ATTACHMENT_ROWS.get(a.table) if a.conv else None
         group, key = [], None
         for values in cur:
             row = dict(zip(names, values))
-            if ignore is None:
-                yield [row]
-                continue
-            k = tuple((n, v) for n, v in row.items() if n not in ignore and n != "_rowid")
-            if group and k != key:
+            k = part_key(a.table, row) if a.conv else None
+            if group and (k is None or k != key):
                 yield group
                 group = []
             group.append(row)
             key = k
+            if k is None:
+                yield group
+                group = []
         if group:
             yield group
+
+    def mms_parts(self) -> dict:
+        """Stored Path -> attachment row of get_sms_mms_attachments (ALEAPP smsmms.py), for the Body rule."""
+        if "get_sms_mms_attachments" not in self.tables:
+            return {}
+        cur = self.db.execute("SELECT * FROM get_sms_mms_attachments")
+        names = [d[0] for d in cur.description]
+        if "stored_path" not in names:
+            return {}
+        return {row["stored_path"]: row for row in (dict(zip(names, v)) for v in cur) if row.get("stored_path")}
 
     def media_items(self):
         return self.db.execute("SELECT id, source_path, extraction_path, type, updated_at, is_embedded "
@@ -163,10 +173,19 @@ def import_lava(folder: Path, out: Path, schemas: Path, files: str = "all", vali
             item = src.media_item(row[0])
             return store(item) if item else None
 
+        def describe(ref: str) -> dict | None:
+            """What the media item of a reference says about a file that is not stored."""
+            row = src.media_item_of(ref)
+            item = src.media_item(row[0]) if row else None
+            if item is None:
+                return None
+            line = media_line(item)
+            return {"name": line["name"], "original_path": line["original_path"], "mime": line["mime"]}
+
         if files == "all" and "_lava_media_items" in src.tables:
             for item in src.media_items():
                 store(item)
-        mapper = Mapper(resolve)
+        mapper = Mapper(resolve, describe, src.mms_parts())
         last = time.time()
         for a in src.artifacts():
             if a.table not in src.tables:
@@ -192,11 +211,14 @@ def import_lava(folder: Path, out: Path, schemas: Path, files: str = "all", vali
                 w.log("warning", f"artifact {a.name!r}: {n_rows} rows, _lava_data.lava says {a.art['record_count']}")
         for reason, n in sorted(demoted.items()):
             w.log("warning", f"{n} record(s) kept as other: {reason}")
+        for reason, n in sorted(mapper.missing.items()):
+            w.log("info", f"{n} missing file(s) listed, reason {reason}")
         unresolved = len(mapper.warnings)
         if unresolved:
-            w.log("warning", f"{unresolved} media references not resolved")
+            w.log("warning", f"{unresolved} media references without a file in the LAVA folder")
     stats.update(device=device_id, records=w.n_records, rejected=w.n_rejected, files_stored=w.n_files,
-                 mapped_by_type=counts, kept_as_other=demoted, media_unresolved=len(mapper.warnings),
+                 mapped_by_type=counts, kept_as_other=demoted, missing_files=mapper.missing,
+                 media_unresolved=len(mapper.warnings),
                  tool=src.tool, total_s=round(time.time() - t0, 1))
     return stats
 

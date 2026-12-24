@@ -15,7 +15,8 @@ the optional position index index.sqlite is not needed; file content is found th
 directory. Exported are records, not raw device files: one LAVA artifact per record type (messages: one per service,
 or per source artifact if the record has no service; other and types without their own table: one per source
 artifact). Every row carries the ARCA record id, the tool and the locator, so a row in LAVA can be traced back to
-the package and from there to the original input. Every row also has a Media column with the files of its record.
+the package and from there to the original input. Every row also has a Media column with the files of its record
+and a Missing Files column listing files the source named but did not deliver (missing_files, spec 5.2).
 
 LAVA structure written as the LEAPPs write it (checked 2026-12-21 against ALEAPP scripts/lavafuncs.py and
 scripts/ilapfuncs.py, commit 760b7a2):
@@ -84,7 +85,16 @@ CREATE VIEW _lava_media_info AS SELECT lmr.id as 'media_ref_id', lmr.media_item_
     lmi.is_embedded FROM _lava_media_references as lmr LEFT JOIN _lava_media_items as lmi ON lmr.media_item_id = lmi.id;
 """
 
-PROVENANCE_COLS = ["Device", "Source Tool", "Source Locator", "ARCA Record ID"]
+PROVENANCE_COLS = ["Missing Files", "Device", "Source Tool", "Source Locator", "ARCA Record ID"]
+
+
+def missing_text(missing: list) -> str | None:
+    """Files the source named but did not deliver (spec 5.2), one line each: role, reason, then what is known."""
+    lines = []
+    for m in missing or ():
+        known = [f"{k}: {m[k]}" for k in ("name", "original_path", "url", "mime", "size", "sha256") if m.get(k) is not None]
+        lines.append(f"{m.get('role')} ({m.get('reason')})" + (" - " + "; ".join(known) if known else ""))
+    return "\n".join(lines) or None
 
 MESSAGE_COLS = [("Timestamp", "datetime"), "Time Role", "Direction", "Sender", "Sender Name", "Recipients", "Message",
                 "Thread ID", "Thread", "Status", ("Read", "datetime"), "Deleted", ("Media", "media"), "Service"]
@@ -298,7 +308,8 @@ def flat(rec: dict, pkg: "ArcaPackage") -> dict:
             "parties": [(p.get("role"), p.get("value"), p.get("display_name"), p.get("is_self"), p.get("kind"))
                         for p in rec.get("parties") or ()],
             "times": [(t.get("role"), t.get("utc")) for t in rec.get("times") or ()],
-            "files": [(f.get("sha256"), f.get("role")) for f in rec.get("files") or ()]}
+            "files": [(f.get("sha256"), f.get("role")) for f in rec.get("files") or ()],
+            "missing_files": rec.get("missing_files") or []}
 
 
 def export(pkg_path: Path, out: Path, types=ALL_TYPES, media: bool = True,
@@ -363,7 +374,7 @@ def export(pkg_path: Path, out: Path, types=ALL_TYPES, media: bool = True,
         return ref
 
     def prov(r):
-        return [r["device"], r["tool"], r["locator"], r["record_id"]]
+        return [missing_text(r["missing_files"]), r["device"], r["tool"], r["locator"], r["record_id"]]
 
     buffers: dict[str, list] = {}
 

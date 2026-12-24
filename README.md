@@ -87,8 +87,13 @@ rules are in the docstring of `src/arca_tools/importers/lava/mapping.py`. In sho
 
 - Artifacts with a conversation view → `message`. The time of the view gets the role `message`. Direction: the
   view's sent value → outgoing, `Incoming`/`Received` → incoming, everything else (empty, `0`, `3`, ...) → unknown;
-  the stored value is kept as `x-lava.direction`. Rows that the LEAPP writes once per attachment are merged into one
-  message (listed per artifact).
+  the stored value is kept as `x-lava.direction`.
+- SMS/MMS (ALEAPP `smsmms.py`): MMS part rows are merged into one message only if `MSG ID` and every message column
+  are equal (in the combined table only `Message Type` MMS); text parts are joined in row order. A `Body` that is
+  the stored path of a missing attachment becomes a missing file, not text. Draft, Outbox and Failed are outgoing
+  with status draft, pending and failed. SMS, MMS and the combined table hold the same messages; each is kept.
+- Google Messages: one record per part row (no message id); an attachment part names a file it does not deliver,
+  which becomes a missing file. A media reference whose file is not in the LAVA folder is a missing file too.
 - Calls (`get_calllog`, call type from the Android call log type), contacts, Chromium and Firefox web history,
   usage stats (`app_usage`) and three location artifacts have their own mapping; everything else → `other`.
 - Every `datetime` column is a time (role `x-lava.<column>` unless the mapping names one). A value the LEAPP could
@@ -97,19 +102,26 @@ rules are in the docstring of `src/arca_tools/importers/lava/mapping.py`. In sho
 
 ## Sources checked for the LAVA format (2026-12-24)
 
-- ALEAPP `scripts/lavafuncs.py`, commit e3943c8: column types, `datetime` as Unix seconds UTC or unparsed text,
-  `date` as `YYYY-MM-DD`, media references.
+- ALEAPP commit e3943c8: `scripts/lavafuncs.py` (column types, `datetime` as Unix seconds UTC or unparsed text,
+  `date` as `YYYY-MM-DD`, media references), `smsmms.py` (one row per MMS part, `MSG ID` = `pdu._id`, stored path in
+  `Body` for a missing attachment, Draft/Outbox/Failed), `googleMessages.py` (one row per part, no message id).
 - Real output of ALEAPP 2026.5.2-dev, LAVA schema version 2: table and column names, value lists of the mapped
-  columns, one row per attachment in the MMS and Google Messages artifacts, direction values per conversation view.
-  The ALEAPP source of the single artifacts was not checked.
+  columns, direction values per conversation view, MMS part rows adjacent and equal in all message columns, Google
+  Messages attachment parts. The ALEAPP source of version 2026.5.2-dev itself was not checked.
 - Android SDK documentation: `CallLog.Calls.TYPE` and `UsageEvents.Event` constants.
 
 ## Mapping
 
-Shared by both importers (`src/arca_tools/importers/common.py`): an item that fits a record type but breaks one of
-its minimum rules (e.g. a message without text whose attachment is not in the input, a call without time or party)
-is kept as `other`, with `x-arca-tools.intended_type` and `x-arca-tools.not_mapped_because`, instead of a record
-that `arca-validate` would reject. The importer logs how many records were kept that way and why.
+Shared by both importers (`src/arca_tools/importers/common.py`), following arca-spec section 5.2:
+
+- Incomplete items keep their type: a message without text, a call without time or number, a contact without name
+  and a location without time stay `message`, `call`, `contact` and `location`; `arca-validate` reports them as
+  `record.incomplete`. Only where a type's schema requires the missing part (`web_visit`, `app_usage`, `event` and
+  `log_entry` need a time; an `app_usage` summary needs a duration or launch count) is the item kept as `other`, with
+  `x-arca-tools.intended_type` and `x-arca-tools.not_mapped_because`. A location without coordinates is `other`.
+- Files that the source names but does not deliver go into `missing_files[]` with role, reason (`not_in_source`,
+  `remote_only`, `unknown`) and what the source states (name, path, URL, MIME type, size). Nothing is invented and
+  no URL is fetched. The LAVA export shows them in the column `Missing Files`.
 
 The UFDR rules and their reasons are in the docstring of `src/arca_tools/importers/ufdr/mapping.py`. In short:
 

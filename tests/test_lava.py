@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""LAVA importer on a synthetic LAVA folder: synthetic LAVA -> ARCA (valid) -> LAVA, and the shared minimum rules."""
+"""LAVA importer on a synthetic LAVA folder: synthetic LAVA -> ARCA (valid) -> LAVA, and the shared type rules."""
 import hashlib
 import json
 import sqlite3
@@ -41,45 +41,74 @@ def test_import_valid(arca_spec, package):
     from arca_validate import validate
     out, stats = package
     assert stats["rejected"] == 0
-    assert stats["rows"] == 28 and stats["records"] == 27          # two MMS rows are one message
+    assert stats["rows"] == 39 and stats["records"] == 36          # MMS parts merged: 3 rows -> 1, 2 rows -> 1
     report = validate(out, full=True, schema_root=arca_spec / "schemas")
     assert report.valid, report.to_text()
+    incomplete = sorted(f.message for f in report.findings if f.code == "record.incomplete")
+    assert incomplete == ["1 call record(s): no party",
+                          "1 message record(s): no text, file, missing file or kind that explains the empty body"]
+    assert stats["missing_files"] == {"not_in_source": 3}
     run = json.loads((out / "manifest.json").read_text())["runs"][0]
     assert run["tool"] == {"name": "ALEAPP", "version": "0.0.0-synthetic"}
     assert [i["name"] for i in run["inputs"]] == ["_lava_artifacts.db", "_lava_data.lava"]
     dev = run["devices"][0]
     assert dev["label"] == "ALEAPP input input.zip" and dev["x-lava.case.case_number"] == "SYN-1"
     assert not any("logo" in k for k in dev)
-    assert stats["mapped_by_type"] == {"message": 8, "other": 7, "call": 2, "contact": 2, "web_visit": 3,
+    assert stats["mapped_by_type"] == {"message": 17, "other": 6, "call": 3, "contact": 2, "web_visit": 3,
                                        "app_usage": 3, "location": 2}
+    assert stats["kept_as_other"] == {"app_usage without time": 1,
+                                      "usage summary without duration and without launch count": 1}
 
 
 def test_messages(package):
     recs = records(package[0])
     chat = by_artifact(recs, "Chat - Messages")
-    msgs = [r for r in chat if r["type"] == "message"]
+    assert all(r["type"] == "message" for r in chat)                     # the empty one too (spec 5.2)
     # direction: only the sent value and Incoming/Received are mapped; '' and '0' stay unknown
-    assert [r["attrs"]["direction"] for r in msgs] == ["incoming", "outgoing", "unknown", "unknown"]
-    assert [r["attrs"]["x-lava.direction"] for r in msgs] == ["Incoming", "Outgoing", "", "0"]
-    assert all(t["role"] == "message" for r in msgs for t in r["times"])
-    assert msgs[0]["times"][0]["utc"] == "2023-11-14T22:13:20Z" and msgs[0]["times"][0]["encoding"] == "unix_seconds"
-    assert len(msgs[1]["files"]) == 1 and msgs[1]["files"][0]["role"] == "attachment"
-    assert msgs[3]["parties"][0]["kind"] == "other"                      # not said whether name or handle
-    empty = [r for r in chat if r["type"] == "other"]
-    assert len(empty) == 1 and empty[0]["attrs"]["x-arca-tools.intended_type"] == "message"
-    assert empty[0]["attrs"]["direction"] == "incoming"                  # attrs kept
-    mms = [r for r in by_artifact(recs, "MMS Messages") if r["type"] == "message"]
-    assert len(mms) == 2 and len(mms[0]["files"]) == 2                   # one row per attachment merged
-    assert len(mms[0]["raw"]["lava_rows"]) == 2 and mms[0]["locator"].endswith("rowids=1,2")
-    assert mms[1]["attrs"]["direction"] == "outgoing" and mms[1]["parties"] == []   # static label: no sender
+    assert [r["attrs"]["direction"] for r in chat] == ["incoming", "outgoing", "unknown", "unknown", "incoming"]
+    assert [r["attrs"]["x-lava.direction"] for r in chat] == ["Incoming", "Outgoing", "", "0", "Incoming"]
+    assert all(t["role"] == "message" for r in chat for t in r["times"])
+    assert chat[0]["times"][0]["utc"] == "2023-11-14T22:13:20Z" and chat[0]["times"][0]["encoding"] == "unix_seconds"
+    assert len(chat[1]["files"]) == 1 and chat[1]["files"][0]["role"] == "attachment"
+    assert chat[3]["parties"][0]["kind"] == "other"                      # not said whether name or handle
+    assert chat[4]["text"] is None and chat[4]["attrs"]["kind"] is None and "missing_files" not in chat[4]
     wa = by_artifact(recs, "WhatsApp - Group Messages")
     assert [(r["type"], r["attrs"]["kind"]) for r in wa] == [("message", "system"), ("message", "text")]
+
+
+def test_sms_mms(package):
+    recs = records(package[0])
+    mms = by_artifact(recs, "MMS Messages")
+    assert len(mms) == 5
+    merged = mms[0]   # three part rows, same MSG ID and message columns
+    assert merged["locator"].endswith("rowids=1,2,3") and len(merged["raw"]["lava_rows"]) == 3
+    assert merged["text"] == "first part\nsecond part" and len(merged["files"]) == 2
+    assert merged["attrs"]["source_message_id"] == "7"
+    assert mms[1]["text"] == "other database"          # same MSG ID, other date: not merged
+    path_body = mms[2]   # Body holds the stored path of a missing attachment
+    assert path_body["text"] is None and path_body["files"] == [] and path_body["attrs"]["kind"] == "media"
+    assert path_body["missing_files"] == [{
+        "role": "attachment", "reason": "not_in_source", "name": "PART_1.jpg",
+        "original_path": "/data/user_de/0/com.android.providers.telephony/app_parts/PART_1", "mime": "image/jpeg",
+        "size": 2048}]
+    assert path_body["attrs"]["direction"] == "outgoing" and path_body["parties"] == []   # static label: no sender
+    assert (mms[3]["attrs"]["direction"], mms[3]["attrs"]["status"]) == ("outgoing", "draft")
+    assert mms[4]["attrs"]["direction"] == "unknown" and "status" not in mms[4]["attrs"]
+    combined = by_artifact(recs, "SMS and MMS Messages")
+    assert [r["text"] for r in combined] == ["first part\nsecond part", "an sms", "an sms"]   # SMS never merged
+    google = by_artifact(recs, "GoogleMessages")
+    assert len(google) == 2                            # no message id: one record per part row
+    assert google[1]["text"] is None and google[1]["attrs"]["kind"] == "media"
+    assert google[1]["missing_files"] == [{"role": "attachment", "reason": "not_in_source", "name": "part1.jpg",
+                                           "original_path": "/data/synthetic/part1.jpg", "mime": "image/jpeg",
+                                           "size": 2048}]
 
 
 def test_calls_contacts_web_usage_location(package):
     recs = records(package[0])
     calls = by_artifact(recs, "Call logs ")
-    assert [r["type"] for r in calls] == ["call", "call", "other"]      # the call without partner
+    assert [r["type"] for r in calls] == ["call", "call", "call"]       # the one without partner too (spec 5.2)
+    assert calls[2]["parties"] == []
     missed, out = calls[0], calls[1]
     assert (missed["attrs"]["direction"], missed["attrs"]["status"]) == ("incoming", "missed")
     assert missed["attrs"]["x-lava.call_type"] == "Missed" and missed["parties"][0]["role"] == "from"
@@ -115,6 +144,10 @@ def test_generic_other(package):
     assert times["x-lava.day"]["precision"] == "day"
     assert first["parties"][0]["role"] == "x-lava.number" and first["parties"][0]["kind"] == "phone"
     assert len(first["files"]) == 2 and first["files"][0]["role"] == "x-lava.pictures"   # JSON list of references
+    gone = things[1]   # media item listed, file not in the LAVA folder
+    assert gone["files"] == [] and gone["missing_files"] == [{
+        "role": "x-lava.pictures", "reason": "not_in_source", "name": "gone.jpg",
+        "original_path": "/data/synthetic/gone.jpg", "mime": "image/jpeg"}]
     assert first["raw"]["blob_data"] == {"base64": "AAE="}
 
 
@@ -154,7 +187,7 @@ def test_lava_roundtrip(arca_spec, lava, package, tmp_path):
     from arca_tools.exporters.lava import export
     out = tmp_path / "lava2"
     stats = export(package[0], out, progress=lambda m: None)
-    assert stats["skipped_types"] == {} and stats["rows"] == 27
+    assert stats["skipped_types"] == {} and stats["rows"] == 36
     db = sqlite3.connect(out / "_lava_artifacts.db")
     meta = json.loads((out / "_lava_data.lava").read_text())
     rows = []
@@ -170,7 +203,10 @@ def test_lava_roundtrip(arca_spec, lava, package, tmp_path):
         table, ids = r["source_locator"].split(";")[1:3]
         for i in ids.split("=")[1].split(","):
             sources[(table[6:], int(i))] = r
-    assert len(sources) == 28
+    assert len(sources) == 39
+    missing = sources[("get_sms_mms_mms", 5)]["missing_files"]   # the examiner sees that an attachment existed
+    assert missing.startswith("attachment (not_in_source) - name: PART_1.jpg;")
+
     def hashes(folder, con, refs):
         q = "SELECT extraction_path FROM _lava_media_info WHERE media_ref_id=?"
         return {hashlib.sha256((folder / con.execute(q, (ref,)).fetchone()[0]).read_bytes()).hexdigest()
@@ -182,30 +218,42 @@ def test_lava_roundtrip(arca_spec, lava, package, tmp_path):
     assert len(exported) == 2 and exported == hashes(lava, src_db, src_refs)
 
 
-def test_minimum_rules():
-    from arca_tools.importers.common import checked
+def test_type_rules():
+    """Incomplete message, call, contact and location keep their type; only a type whose schema requires the
+    missing part (here app_usage without time) does not fit and becomes other."""
+    from arca_tools.importers.common import checked, missing_file
+    base = {"locator": "x", "times": [], "parties": [], "text": None, "files": [], "raw": {}}
+    for rtype, attrs in (("message", {"direction": "unknown"}), ("call", {}), ("contact", {}),
+                         ("location", {"latitude": 1.0, "longitude": 2.0})):
+        assert checked(dict(base, type=rtype, attrs=attrs))["type"] == rtype
     counter = {}
-    msg = {"type": "message", "locator": "x", "times": [], "parties": [], "text": None, "files": [],
-           "attrs": {"direction": "unknown", "thread": {"id": "1"}}, "raw": {}}
-    assert checked(dict(msg, attrs=dict(msg["attrs"], kind="location")))["type"] == "message"
-    kept = checked(msg, counter)
-    assert kept["type"] == "other" and kept["attrs"]["x-arca-tools.intended_type"] == "message"
-    assert counter == {"message without text and without a stored file": 1}
-    call = {"type": "call", "locator": "y", "times": [], "parties": [{"role": "to"}], "files": [], "attrs": {},
-            "raw": {}}
-    assert checked(call)["attrs"]["x-arca-tools.not_mapped_because"] == "call without time"
+    usage = checked(dict(base, type="app_usage", attrs={"app": "a", "activity": "launch"}), counter)
+    assert usage["type"] == "other" and usage["attrs"]["x-arca-tools.intended_type"] == "app_usage"
+    assert counter == {"app_usage without time": 1}
+    assert missing_file("attachment", "remote_only", url="https://example.invalid", name="", size=-1) == {
+        "role": "attachment", "reason": "remote_only", "url": "https://example.invalid"}   # nothing invented
+    with pytest.raises(ValueError):
+        missing_file("attachment", "lost")
 
 
-def test_ufdr_shared_location_message():
-    """A UFED message with only a Position is a shared location (kind location), so it stays a message."""
+def test_ufdr_attachments_without_content():
+    """A UFED message with only a Position is a shared location; attachments whose content is not in the UFDR go
+    into missing_files (not_in_source with the tagged file's name and path, remote_only for a URL)."""
     from arca_tools.importers.common import checked
     from arca_tools.importers.ufdr.mapping import Mapper
+    url_att = {"type": "Attachment", "attrs": {"id": "a1"}, "fields": {"URL": "https://example.invalid"}}
     m = {"type": "InstantMessage", "attrs": {"id": "m1"}, "fields": {"TimeStamp": "2023-11-14T22:13:20+00:00"},
          "models": {"Position": {"type": "Coordinate", "attrs": {}, "fields": {"Latitude": "1", "Longitude": "2"}}},
-         "multi_models": {"Attachments": [{"type": "Attachment", "attrs": {"id": "a1"},
-                                           "fields": {"URL": "https://example.invalid"}}]}}
-    rec = checked(Mapper(lambda fid, lp: None).message(m, None))
+         "multi_models": {"Attachments": [url_att]}}
+    mapper = Mapper(lambda fid, lp: None,
+                    lambda fid: {"name": "x.jpg", "original_path": "/data/x.jpg"} if fid == "f1" else None)
+    rec = checked(mapper.message(m, None))
     assert rec["type"] == "message" and rec["attrs"]["kind"] == "location"
-    m2 = dict(m, models={})
-    rec2 = checked(Mapper(lambda fid, lp: None).message(m2, None))
-    assert rec2["type"] == "other" and rec2["attrs"]["x-arca-tools.intended_type"] == "message"
+    assert rec["missing_files"] == [{"role": "attachment", "reason": "remote_only", "url": "https://example.invalid"}]
+    tagged = {"type": "Attachment", "attrs": {"id": "a2", "file_id": "f1"}, "fields": {"ContentType": "image/jpeg"}}
+    rec2 = checked(mapper.message(dict(m, models={}, multi_models={"Attachments": [tagged]}), None))
+    assert rec2["type"] == "message" and rec2["attrs"]["kind"] == "media" and rec2["files"] == []
+    assert rec2["missing_files"] == [{"role": "attachment", "reason": "not_in_source", "name": "x.jpg",
+                                      "original_path": "/data/x.jpg", "mime": "image/jpeg"}]
+    rec3 = checked(mapper.message(dict(m, models={}, multi_models={}), None))
+    assert rec3["type"] == "message" and rec3["attrs"]["kind"] is None and "missing_files" not in rec3

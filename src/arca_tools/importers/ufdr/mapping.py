@@ -36,10 +36,10 @@ location
 Chat -> one `other` record for the chat itself (participants, times), its messages as above.
 everything else -> other, with every TimeStamp field as a time with role x-ufed.<field name in lowercase>.
 
-message kind: text if Body, else media if a file is stored, else location if the model has a Position (shared
-location), else contact if it has SharedContacts. A record that still breaks a minimum rule of its type (e.g. a
-message without text whose attachment is not in the UFDR, a call without TimeStamp) is kept as `other` by the
-importer (arca_tools.importers.common).
+message kind: text if Body, else media if an attachment is stored, else location if the model has a Position
+(shared location), else media if an attachment is missing, else contact if it has SharedContacts. Incomplete items keep their type (spec 5.2):
+a message without text, a call without TimeStamp or party, a contact without name, a location without time.
+Attachments whose content is not in the UFDR go into missing_files (see Mapper.attachments).
 
 Timestamps: encoding iso8601, raw = the text as stored, utc computed here from the offset in the text
 (spec 6.3 says the host computes it; this importer plays both roles).
@@ -48,6 +48,8 @@ from __future__ import annotations
 
 import datetime
 import re
+
+from arca_tools.importers.common import missing_file
 
 PLUGIN = {"name": "ufdr-importer", "version": "0.1.0"}
 TZ_RE = re.compile(r"(Z|[+-]\d{2}:\d{2})$")
@@ -131,25 +133,45 @@ def timed_fields(m: dict, roles: dict[str, str]) -> list[dict]:
 
 
 class Mapper:
-    """Turns models into records. `resolve_file(file_id, local_path)` returns a stored sha256 or None."""
+    """Turns models into records. `resolve_file(file_id, local_path)` returns a stored sha256 or None;
+    `describe_file(file_id)` returns what the tagged file says about a file without content (name, original_path)
+    or None."""
 
-    def __init__(self, resolve_file):
+    def __init__(self, resolve_file, describe_file=None):
         self.resolve_file = resolve_file
+        self.describe_file = describe_file or (lambda file_id: None)
         self.warnings: list[str] = []
+        self.missing: dict[str, int] = {}   # reason -> count of missing_files entries
 
-    def attachments(self, m: dict) -> list[dict]:
-        files, seen = [], set()
+    def attachments(self, m: dict, role: str = "attachment") -> tuple[list[dict], list[dict]]:
+        """(files, missing_files). An attachment whose content is not in the UFDR is a missing file: reason
+        not_in_source if it names a file (file_id, extracted path or file name), remote_only if it has only a URL,
+        else unknown. Name, MIME type and URL as stated by the attachment model; path from the tagged file."""
+        files, missing, seen = [], [], set()
         atts = list(m.get("multi_models", {}).get("Attachments", []))
         if m.get("models", {}).get("Attachment"):
             atts.append(m["models"]["Attachment"])
         for att in atts:
-            sha = self.resolve_file(att["attrs"].get("file_id"), f(att, "attachment_extracted_path"))
-            if sha is None:
-                self.warnings.append(f"attachment {att['attrs'].get('id')} of {m['attrs'].get('id')}: file not in the UFDR")
-            elif sha not in seen:
-                seen.add(sha)
-                files.append({"sha256": sha, "role": "attachment"})
-        return files
+            file_id, extracted = att["attrs"].get("file_id"), f(att, "attachment_extracted_path")
+            sha = self.resolve_file(file_id, extracted)
+            if sha is not None:
+                if sha not in seen:
+                    seen.add(sha)
+                    files.append({"sha256": sha, "role": role})
+                continue
+            self.warnings.append(f"attachment {att['attrs'].get('id')} of {m['attrs'].get('id')}: file not in the UFDR")
+            tagged = (self.describe_file(file_id) if file_id else None) or {}
+            if file_id or extracted or f(att, "Filename"):
+                reason = "not_in_source"
+            elif f(att, "URL"):
+                reason = "remote_only"
+            else:
+                reason = "unknown"
+            self.missing[reason] = self.missing.get(reason, 0) + 1
+            missing.append(missing_file(role, reason, name=f(att, "Filename") or tagged.get("name"),
+                                        original_path=tagged.get("original_path"), url=f(att, "URL"),
+                                        mime=f(att, "ContentType")))
+        return files, missing
 
     def message(self, m: dict, chat: dict | None) -> dict:
         frm = m.get("models", {}).get("From")
@@ -159,7 +181,7 @@ class Mapper:
         direction = {True: "outgoing", False: "incoming"}.get(owner, "unknown")
         parties = [p for p in [party("from", frm)] if frm] + [party("to", t) for t in m.get("multi_models", {}).get("To", [])]
         parties = [p for p in parties if p]
-        files = self.attachments(m)
+        files, missing = self.attachments(m)
         body = f(m, "Body")
         thread = None
         if chat is not None:
@@ -172,6 +194,8 @@ class Mapper:
         kind = "text" if body else ("media" if files else None)
         if kind is None and m.get("models", {}).get("Position"):
             kind = "location"   # a shared location: the model carries a Position and nothing else to show
+        elif kind is None and missing:
+            kind = "media"
         elif kind is None and m.get("multi_models", {}).get("SharedContacts"):
             kind = "contact"
         attrs = {"direction": direction, "service": source.lower() if source else None,
@@ -191,10 +215,13 @@ class Mapper:
             if chat["fields"].get("ChatType"):
                 attrs["x-ufed.chat_type"] = chat["fields"]["ChatType"]
         raw = m if chat is None else {"model": m, "chat": {"attrs": chat["attrs"], "fields": dict(chat["fields"])}}
-        return {"type": "message", "locator": locator(m),
-                "times": timed_fields(m, {"TimeStamp": "message", "DateRead": "read", "DateDelivered": "delivered",
-                                          "DateDeleted": "deleted"}),
-                "parties": parties, "text": body, "files": files, "attrs": attrs, "raw": raw}
+        rec = {"type": "message", "locator": locator(m),
+               "times": timed_fields(m, {"TimeStamp": "message", "DateRead": "read", "DateDelivered": "delivered",
+                                         "DateDeleted": "deleted"}),
+               "parties": parties, "text": body, "files": files, "attrs": attrs, "raw": raw}
+        if missing:
+            rec["missing_files"] = missing
+        return rec
 
     def call(self, m: dict) -> dict:
         d = (f(m, "Direction") or "").lower()
@@ -261,9 +288,12 @@ class Mapper:
     def other(self, m: dict) -> dict:
         roles = {n: "x-ufed." + re.sub(r"[^a-z0-9_.-]", "_", n.lower())
                  for n, t in m.get("field_types", {}).items() if t == "TimeStamp"}
-        return {"type": "other", "locator": locator(m), "times": timed_fields(m, roles), "parties": [], "text": None,
-                "files": self.attachments(m), "attrs": {"source_artifact": f"UFED {m['type']}", **ufed_common(m)},
-                "raw": m}
+        files, missing = self.attachments(m)
+        rec = {"type": "other", "locator": locator(m), "times": timed_fields(m, roles), "parties": [], "text": None,
+               "files": files, "attrs": {"source_artifact": f"UFED {m['type']}", **ufed_common(m)}, "raw": m}
+        if missing:
+            rec["missing_files"] = missing
+        return rec
 
     def records(self, kind: str, m: dict, ctx: dict | None):
         """Yield records for one reader event."""

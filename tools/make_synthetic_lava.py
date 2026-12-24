@@ -4,11 +4,14 @@
 Usage: python make_synthetic_lava.py <out folder> [--wal]
 
 All values are invented (+999 numbers, example.invalid addresses). The folder reproduces the forms seen in real
-ALEAPP output: a conversation view with direction values Outgoing, Incoming, '' and '0'; an MMS artifact with one row
-per attachment; WhatsApp system messages without text; a call log whose Type carries HTML icon markup, one call
-without partner; contacts; Chromium visits and history; usage stats events and summaries (one without time, one
-without duration); a location artifact; and an other artifact with a datetime column holding text the LEAPP could
-not parse, a date column, a phonenumber column, a media column with a JSON list of references and a blob column.
+ALEAPP output and in ALEAPP's smsmms.py and googleMessages.py: a conversation view with direction values Outgoing,
+Incoming, '' and '0' and a message without content; MMS with one row per part (text parts included), the same MSG ID
+from another database, a stored path in Body for a missing attachment, Draft and All messages; the combined SMS/MMS
+table with overlapping ids; Google Messages parts without message id; WhatsApp system messages without text; a call
+log whose Type carries HTML icon markup, one call without partner; contacts; Chromium visits and history; usage
+stats events and summaries (one without time, one without duration); a location artifact; and an other artifact
+with a datetime column holding text the LEAPP could not parse, a date column, a phonenumber column, a media column
+with a JSON list of references, a media reference whose file is not in the folder and a blob column.
 --wal also writes a non-empty _lava_artifacts.db-wal file (the importer must refuse the folder).
 """
 from __future__ import annotations
@@ -42,11 +45,30 @@ ARTIFACTS = {
                   "directionColumn": "direction", "directionSentValue": "Outgoing", "timeColumn": "timestamp",
                   "senderColumn": "sender", "mediaColumn": "attachment"}),
         artifact("get_sms_mms_mms", "MMS Messages", "smsmms",
-                 ["date", "thread_id", "address", "body", "direction", "media"],
-                 {"date": "datetime", "media": "media"},
+                 ["date", "date_sent", "direction", "from_address", "body", "media", "msg_id", "thread_id", "read",
+                  "to_address", "cc", "bcc"],
+                 {"date": "datetime", "date_sent": "datetime", "media": "media"},
+                 {"conversationDiscriminatorColumn": "thread_id", "textColumn": "body", "directionColumn": "direction",
+                  "directionSentValue": "Sent", "timeColumn": "date", "senderColumn": "from_address",
+                  "sentMessageStaticLabel": "Local User", "mediaColumn": "media"}),
+        artifact("get_sms_mms_combined", "SMS and MMS Messages", "smsmms",
+                 ["date", "date_sent", "direction", "address", "body", "media", "message_type", "msg_id", "thread_id",
+                  "read", "to_address", "cc", "bcc"],
+                 {"date": "datetime", "date_sent": "datetime", "media": "media"},
                  {"conversationDiscriminatorColumn": "thread_id", "textColumn": "body", "directionColumn": "direction",
                   "directionSentValue": "Sent", "timeColumn": "date", "senderColumn": "address",
-                  "sentMessageStaticLabel": "Local User", "mediaColumn": "media"}),
+                  "sentMessageStaticLabel": "Local User", "mediaColumn": "media", "extraColumns": ["Message Type"]}),
+        artifact("get_sms_mms_attachments", "MMS Attachments", "smsmms",
+                 ["date", "file_name", "media", "content_type_as_stored", "status", "size_bytes", "msg_id",
+                  "part_id", "stored_path"],
+                 {"date": "datetime", "media": "media"}),
+        artifact("get_googlemessages", "GoogleMessages", "googleMessages",
+                 ["message_timestamp", "direction", "message_sender", "message", "message_type",
+                  "attachment_byte_size", "attachment_location", "conversation_id"],
+                 {"message_timestamp": "datetime", "message_sender": "phonenumber"},
+                 {"conversationDiscriminatorColumn": "conversation_id", "textColumn": "message",
+                  "directionColumn": "direction", "directionSentValue": "Outgoing",
+                  "timeColumn": "message_timestamp", "senderColumn": "message_sender"}),
         artifact("get_whatsapp_group_messages", "WhatsApp - Group Messages", "WhatsApp",
                  ["message_timestamp", "conversation_key", "sending_party", "message", "message_direction",
                   "message_type", "content", "media"],
@@ -110,9 +132,10 @@ CREATE VIEW _lava_media_info AS SELECT lmr.id as 'media_ref_id', lmr.media_item_
 """)
     refs = {}
 
-    def media(key: str, content: bytes, artifact_name: str) -> str:
+    def media(key: str, content: bytes, artifact_name: str, keep_file: bool = True) -> str:
         item = hashlib.sha1(f"/data/synthetic/{key}".encode()).hexdigest()
-        (out / "media" / f"{item}.jpg").write_bytes(content)
+        if keep_file:
+            (out / "media" / f"{item}.jpg").write_bytes(content)
         db.execute("INSERT OR IGNORE INTO _lava_media_items VALUES (?,?,?,?,?,?,?,?)",
                    (item, f"/data/synthetic/{key}.jpg", f"media/{item}.jpg", "image/jpeg", "not parsed yet", None,
                     T0, 0))
@@ -130,10 +153,37 @@ CREATE VIEW _lava_media_info AS SELECT lmr.id as 'media_ref_id', lmr.media_item_
             (T0 + 3, "t2", "user.one", "odd direction", "0", None),
             (T0 + 4, "t2", "user.one", None, "Incoming", None),       # nothing to show: kept as other
         ],
-        "get_sms_mms_mms": [   # one row per attachment: one message with two files
-            (T0 + 10, "5", "+99900000003", "two pictures", "Received", media("mms1", pic(2), "MMS Messages")),
-            (T0 + 10, "5", "+99900000003", "two pictures", "Received", media("mms2", pic(3), "MMS Messages")),
-            (T0 + 11, "5", "+99900000003", "sent", "Sent", None),
+        # one row per MMS part, text parts included (ALEAPP smsmms.py)
+        "get_sms_mms_mms": [
+            (T0 + 10, T0 + 9, "Received", "+99900000003", "first part", None, "7", "5", "1", "+99900000000", None, None),
+            (T0 + 10, T0 + 9, "Received", "+99900000003", None, media("mms1", pic(2), "MMS Messages"), "7", "5", "1",
+             "+99900000000", None, None),
+            (T0 + 10, T0 + 9, "Received", "+99900000003", "second part", media("mms2", pic(3), "MMS Messages"), "7",
+             "5", "1", "+99900000000", None, None),
+            # same MSG ID, other date: another mmssms.db (e.g. another Android user); not merged
+            (T0 + 99, T0 + 98, "Received", "+99900000003", "other database", None, "7", "5", "1", "+99900000000",
+             None, None),
+            # attachment file missing: ALEAPP writes its stored path into Body
+            (T0 + 11, None, "Sent", "+99900000000", "/data/user_de/0/com.android.providers.telephony/app_parts/PART_1",
+             None, "8", "5", "1", "+99900000003", None, None),
+            (T0 + 12, None, "Draft", "+99900000000", "a draft", None, "9", "5", "1", None, None, None),
+            (T0 + 13, None, "All messages", "+99900000000", "unclear", None, "10", "5", "1", None, None, None),
+        ],
+        "get_sms_mms_combined": [   # SMS and MMS ids overlap: the SMS row with MSG ID 7 is never merged
+            (T0 + 10, T0 + 9, "Received", "+99900000003", "first part", None, "MMS", "7", "5", "1", "+99900000000",
+             None, None),
+            (T0 + 10, T0 + 9, "Received", "+99900000003", "second part", None, "MMS", "7", "5", "1", "+99900000000",
+             None, None),
+            (T0 + 10, T0 + 9, "Received", "+99900000003", "an sms", None, "SMS", "7", "5", "1", None, None, None),
+            (T0 + 10, T0 + 9, "Received", "+99900000003", "an sms", None, "SMS", "7", "5", "1", None, None, None),
+        ],
+        "get_sms_mms_attachments": [
+            (T0 + 11, "PART_1.jpg", None, "image/jpeg", "Referenced, file not in extraction", "2048", "8", "1",
+             "/data/user_de/0/com.android.providers.telephony/app_parts/PART_1"),
+        ],
+        "get_googlemessages": [   # one row per part, no message id: not merged
+            (T0 + 14, "Incoming", "+99900000003", "pictures", "text/plain", "", None, "3"),
+            (T0 + 14, "Incoming", "+99900000003", None, "image/jpeg", "2048", "/data/synthetic/part1.jpg", "3"),
         ],
         "get_whatsapp_group_messages": [
             (T0 + 20, "g1@g.example.invalid", "Local", None, "Outgoing", "System Message", "created group", None),
@@ -171,7 +221,7 @@ CREATE VIEW _lava_media_info AS SELECT lmr.id as 'media_ref_id', lmr.media_item_
         "get_things": [
             ("not a time", "2023-11-14", "+99900000007",
              json.dumps([media("thing1", pic(4), "Things"), media("thing2", pic(1), "Things")]), b"\x00\x01", "x"),
-            (T0 + 80, None, None, None, None, "y"),
+            (T0 + 80, None, None, media("gone", pic(5), "Things", keep_file=False), None, "y"),   # file not in folder
         ],
     }
     meta_artifacts = {}

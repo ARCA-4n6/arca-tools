@@ -107,6 +107,38 @@ def test_device_without_identifiers_and_case_info(arca_spec, tmp_path):
         assert dev["x-ufed.case.case_number"] == "SYNTH-CASE-0001"
 
 
+def test_incomplete_items_keep_their_type(arca_spec, tmp_path):
+    """Spec 5.2: incomplete items stay message, call, contact, location; the validator warns; attachments without
+    content are listed in missing_files and shown in the LAVA export."""
+    from arca_validate import validate
+    from arca_tools.exporters.lava import export
+    from arca_tools.importers.ufdr.importer import import_ufdr
+    src = tmp_path / "inc.ufdr"
+    make_ufdr(src, "--incomplete", "--chats", "1", "--messages-per-chat", "2", "--attachment-every", "0")
+    out = tmp_path / "p.arca"
+    stats = import_ufdr(src, out, arca_spec / "schemas" / "0.1", progress=lambda m: None)
+    assert stats["rejected"] == 0 and stats["kept_as_other"] == {}
+    assert stats["missing_files"] == {"not_in_source": 1, "remote_only": 1}
+    assert stats["mapped_by_type"] == {"message": 5, "other": 1, "call": 4, "contact": 4, "location": 4}
+    report = validate(out, full=True, schema_root=arca_spec / "schemas")
+    assert report.valid, report.to_text()
+    assert sorted(f.message for f in report.findings if f.code == "record.incomplete") == [
+        "1 call record(s): no party", "1 call record(s): no time", "1 contact record(s): neither name nor identifier",
+        "1 location record(s): no time",
+        "1 message record(s): no text, file, missing file or kind that explains the empty body"]
+    msgs = {r["locator"]: r for r in records(out) if r["type"] == "message" and r.get("missing_files")}
+    reasons = sorted(m["reason"] for r in msgs.values() for m in r["missing_files"])
+    assert reasons == ["not_in_source", "remote_only"]
+    tagged = next(m for r in msgs.values() for m in r["missing_files"] if m["reason"] == "not_in_source")
+    assert tagged == {"role": "attachment", "reason": "not_in_source", "name": "missing.jpg",
+                      "original_path": "/data/media/0/DCIM/missing.jpg", "mime": "image/jpeg"}
+    lava = tmp_path / "lava"
+    export(out, lava, progress=lambda m: None)
+    db = sqlite3.connect(lava / "_lava_artifacts.db")
+    shown = [r[0] for r in db.execute('SELECT missing_files FROM "arca_messages_whatsapp" WHERE missing_files IS NOT NULL')]
+    assert len(shown) == 2 and any("missing.jpg" in s for s in shown)
+
+
 def test_export_receipt_and_journal(arca_spec, tmp_path):
     """The LAVA export leaves a receipt that leads back to device, exhibit number and input hash."""
     import hashlib

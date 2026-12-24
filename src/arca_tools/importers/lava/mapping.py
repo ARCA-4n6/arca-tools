@@ -28,12 +28,28 @@ Messages (artifacts with a conversation view):
   it has an @, else other (the view does not say whether it is a name or a handle).
 - thread: id = conversationDiscriminatorColumn, label = conversationLabelColumn; is_group null.
 - service null; source_artifact = artifact name.
-- Rows of one message: MERGE_ATTACHMENT_ROWS lists artifacts that write one row per attachment (rows identical in
-  every column except the listed attachment columns). Such rows become one message with all files; raw keeps every
-  row. Other repeated rows are separate records.
-- kind: text if there is text, media if a file is stored, else from MESSAGE_KIND_COLUMNS where the LEAPP states the
-  kind in a column (e.g. WhatsApp 'System Message' -> system). A message that has none of these is kept as `other`
-  by the importer (arca_tools.importers.common).
+- kind: text if there is text, media if a file is stored or missing, else from MESSAGE_KIND_COLUMNS where the LEAPP
+  states the kind in a column (e.g. WhatsApp 'System Message' -> system). A message without any of these stays a
+  message (spec 5.2: incomplete records keep their type).
+
+SMS and MMS (ALEAPP smsmms.py, get_sms_mms_mms, get_sms_mms_combined, get_sms_mms; facts from ALEAPP commit
+e3943c8, column names checked on 2026.5.2-dev output):
+- One row per MMS part, text parts included. MSG ID is pdu._id, unique only within one mmssms.db, and no column
+  names the database. Adjacent rows are merged into one message only if MSG ID and every message column are equal
+  (MMS_MESSAGE_COLUMNS); in the combined table only rows with Message Type MMS (SMS and MMS ids overlap). Text parts
+  are joined in row order with a line break; raw keeps every row; source_message_id = MSG ID.
+- If the attachment file is missing, ALEAPP writes its stored path into Body. A Body that equals a Stored Path of
+  get_sms_mms_attachments in a row without Media is not text: it becomes a missing file (reason not_in_source, with
+  name, MIME type and size of that attachment row).
+- Direction / Type: Draft, Outbox and Failed are outgoing messages that were not (yet) sent: direction outgoing,
+  status draft, pending and failed. All messages -> unknown.
+- Google Messages (googleMessages.py) also writes one row per part but has no message id, so its rows are not merged.
+  An attachment part names its file in Attachment Location without delivering it: a missing file (not_in_source,
+  path, size, MIME type from Message Type), see MISSING_FILE_COLUMNS.
+- SMS, MMS and the combined table hold the same messages; each is kept as its own record (spec 6.4).
+
+Missing files: a media reference whose file is not in the LAVA folder becomes a missing file (not_in_source, with
+the media item's source path, name and type); a reference without media item becomes one with reason unknown.
 
 Artifacts with their own table (TABLES): calls, contacts, web history, app usage, locations. See the functions.
 Everything else -> other.
@@ -45,19 +61,35 @@ import datetime
 import json
 import re
 
+from arca_tools.importers.common import missing_file
+
 PLUGIN = {"name": "lava-importer", "version": "0.1.0"}
 PHONE_RE = re.compile(r"^\+?[\d\s()./-]{5,}$")
 HTML_TAG_RE = re.compile(r"<[^>]*>")
 DUR_RE = re.compile(r"^(?:(\d+)\.)?(\d{1,2}):(\d{2}):(\d{2})(?:\.(\d+))?$")
 INCOMING_VALUES = {"incoming", "received"}
 
-# Seen on ALEAPP 2026.5.2-dev output: rows of one message that differ only in these columns (one row per attachment).
-# The ALEAPP source of these artifacts was not checked.
-MERGE_ATTACHMENT_ROWS = {
-    "get_sms_mms_mms": {"media"},
-    "get_sms_mms_combined": {"media"},
-    "get_googlemessages": {"attachment_byte_size", "attachment_location"},
-}
+# MMS part rows (see module docstring): tables, and the column/value a row must have to be an MMS part.
+MERGE_PARTS = {"get_sms_mms_mms": None, "get_sms_mms_combined": ("message_type", "MMS")}
+MMS_MESSAGE_COLUMNS = ("msg_id", "date", "date_sent", "direction", "from_address", "address", "to_address", "cc",
+                       "bcc", "thread_id", "read")
+SMS_MMS_TABLES = {"get_sms_mms_mms", "get_sms_mms_combined", "get_sms_mms"}
+# Columns in which a LEAPP names an attachment it does not deliver as media (path on the device, size, MIME type).
+# Google Messages: one row per part; an attachment part has Attachment Location and Attachment Byte Size, and its
+# Message Type holds the MIME type (seen on ALEAPP 2026.5.2-dev output; none of these files is in the LAVA folder).
+MISSING_FILE_COLUMNS = {"get_googlemessages": {"path": "attachment_location", "size": "attachment_byte_size",
+                                               "mime": "message_type"}}
+SMS_MMS_UNSENT = {"draft": "draft", "outbox": "pending", "failed": "failed"}   # direction/type -> message status
+
+
+def part_key(table: str, row: dict):
+    """Key of the message an MMS part row belongs to, or None if the row is not merged with others."""
+    if table not in MERGE_PARTS or row.get("msg_id") in (None, ""):
+        return None
+    cond = MERGE_PARTS[table]
+    if cond and row.get(cond[0]) != cond[1]:
+        return None
+    return tuple(row.get(c) for c in MMS_MESSAGE_COLUMNS if c in row)
 # Message kind from a column in which the LEAPP states the kind of message, for messages without text and file.
 # Values as written by ALEAPP 2026.5.2-dev (WhatsApp column Message Type); other values give no kind.
 _WHATSAPP_KINDS = ("message_type", {"System Message": "system", "Live Location": "location",
@@ -168,11 +200,21 @@ class Artifact:
 
 
 class Mapper:
-    """Turns LAVA rows into records. `resolve_media(ref)` returns the sha256 of a stored file or None."""
+    """Turns LAVA rows into records. `resolve_media(ref)` returns the sha256 of a stored file or None;
+    `describe_media(ref)` returns what the media item says about a file that is not stored (name, original_path,
+    mime) or None if the reference has no media item. `mms_parts` maps a Stored Path of get_sms_mms_attachments to
+    that attachment row (for the Body rule of SMS/MMS)."""
 
-    def __init__(self, resolve_media):
+    def __init__(self, resolve_media, describe_media=None, mms_parts: dict | None = None):
         self.resolve_media = resolve_media
+        self.describe_media = describe_media or (lambda ref: None)
+        self.mms_parts = mms_parts or {}
         self.warnings: list[str] = []
+        self.missing: dict[str, int] = {}   # reason -> count of missing_files entries
+
+    def add_missing(self, out: list, role: str, reason: str, **info) -> None:
+        self.missing[reason] = self.missing.get(reason, 0) + 1
+        out.append(missing_file(role, reason, **info))
 
     # ------------------------------------------------------------------ generic parts
     def times(self, a: Artifact, row: dict, roles: dict[str, str] | None = None) -> list[dict]:
@@ -199,18 +241,25 @@ class Mapper:
                 return [value]
         return [value]
 
-    def files(self, a: Artifact, rows: list[dict], role: str | None = None) -> list[dict]:
-        out, seen = [], set()
+    def files(self, a: Artifact, rows: list[dict], role: str | None = None) -> tuple[list[dict], list[dict]]:
+        """(files, missing_files) of all media cells of the rows."""
+        out, missing, seen = [], [], set()
         for row in rows:
             for c in a.columns_of("media"):
                 for ref in self.media_refs(row.get(c)):
                     sha = self.resolve_media(str(ref))
-                    if sha is None:
-                        self.warnings.append(f"{a.table}: media reference not resolved")
-                    elif sha not in seen:
-                        seen.add(sha)
-                        out.append({"sha256": sha, "role": role or x_role(c)})
-        return out
+                    if sha is not None:
+                        if sha not in seen:
+                            seen.add(sha)
+                            out.append({"sha256": sha, "role": role or x_role(c)})
+                        continue
+                    self.warnings.append(f"{a.table}: media file not in the LAVA folder")
+                    info = self.describe_media(str(ref))
+                    if info is None:
+                        self.add_missing(missing, role or x_role(c), "unknown")
+                    else:
+                        self.add_missing(missing, role or x_role(c), "not_in_source", **info)
+        return out, missing
 
     @staticmethod
     def raw(row: dict) -> dict:
@@ -222,26 +271,35 @@ class Mapper:
         return f"_lava_artifacts.db;table={a.table};rowid{'s' if len(rows) > 1 else ''}={ids}"
 
     def base(self, rtype: str, a: Artifact, rows: list[dict], attrs: dict, times=None, parties=None, files=None,
-             body=None) -> dict:
+             body=None, missing=None) -> dict:
         row = rows[0]
         attrs = {**attrs, "source_artifact": a.name}
-        return {"type": rtype, "locator": self.locator(a, rows),
-                "times": self.times(a, row) if times is None else times,
-                "parties": self.phone_parties(a, row) if parties is None else parties, "text": body,
-                "files": self.files(a, rows) if files is None else files, "attrs": attrs,
-                "raw": self.raw(row) if len(rows) == 1 else {"lava_rows": [dict(self.raw(r), _rowid=r["_rowid"])
-                                                                           for r in rows]}}
+        if files is None:
+            files, missing = self.files(a, rows)
+        rec = {"type": rtype, "locator": self.locator(a, rows),
+               "times": self.times(a, row) if times is None else times,
+               "parties": self.phone_parties(a, row) if parties is None else parties, "text": body,
+               "files": files, "attrs": attrs,
+               "raw": self.raw(row) if len(rows) == 1 else {"lava_rows": [dict(self.raw(r), _rowid=r["_rowid"])
+                                                                          for r in rows]}}
+        if missing:
+            rec["missing_files"] = missing
+        return rec
 
     # ------------------------------------------------------------------ messages
     def message(self, a: Artifact, rows: list[dict]) -> dict:
         conv, row = a.conv, rows[0]
         col = lambda key: row.get(conv[key]) if conv.get(key) in row else None   # noqa: E731
         stored = col("directionColumn")
+        status = None
         if conv.get("directionColumn") in row and text(stored) is not None:
+            value = str(stored).strip().lower()
             if str(stored) == str(conv.get("directionSentValue")):
                 direction = "outgoing"
-            elif str(stored).strip().lower() in INCOMING_VALUES:
+            elif value in INCOMING_VALUES:
                 direction = "incoming"
+            elif a.table in SMS_MMS_TABLES and value in SMS_MMS_UNSENT:
+                direction, status = "outgoing", SMS_MMS_UNSENT[value]
             else:
                 direction = "unknown"
         else:
@@ -255,19 +313,40 @@ class Mapper:
         parties += self.phone_parties(a, row, skip={sender_col})
         tcol = conv.get("timeColumn")
         times = self.times(a, row, {tcol: "message"} if tcol else None)
-        files = self.files(a, rows, "attachment")
-        body = text(col("textColumn"))
+        files, missing = self.files(a, rows, "attachment")
+        tcol_text, mcol = conv.get("textColumn"), conv.get("mediaColumn")
+        parts = []
+        for r in rows:   # text parts in row order; a stored path in Body of an SMS/MMS row is a missing file
+            part = text(r.get(tcol_text)) if tcol_text in r else None
+            att = self.mms_parts.get(part) if part and a.table in SMS_MMS_TABLES and not r.get(mcol) else None
+            if att is not None:
+                self.add_missing(missing, "attachment", "not_in_source", name=text(att.get("file_name")),
+                                 original_path=part, mime=text(att.get("content_type_as_stored")),
+                                 size=number(att.get("size_bytes")))
+            elif part:
+                parts.append(part)
+            named = MISSING_FILE_COLUMNS.get(a.table)
+            if named and text(r.get(named["path"])):
+                mime = text(r.get(named["mime"]))
+                self.add_missing(missing, "attachment", "not_in_source", original_path=text(r.get(named["path"])),
+                                 name=text(r.get(named["path"])).replace("\\", "/").rsplit("/", 1)[-1],
+                                 mime=mime if mime and "/" in mime else None, size=number(r.get(named["size"])))
+        body = "\n".join(parts) or None
         thread_id = text(col("conversationDiscriminatorColumn"))
-        kind = "text" if body else ("media" if files else None)
+        kind = "text" if body else ("media" if files or missing else None)
         if kind is None and a.table in MESSAGE_KIND_COLUMNS:
             column, kinds = MESSAGE_KIND_COLUMNS[a.table]
             kind = kinds.get(row.get(column))
         attrs = {"direction": direction, "service": None, "kind": kind,
                  "thread": {"id": thread_id, "label": text(col("conversationLabelColumn")), "is_group": None}
                  if thread_id else None}
+        if status:
+            attrs["status"] = status
+        if a.table in MERGE_PARTS and text(row.get("msg_id")):
+            attrs["source_message_id"] = text(row.get("msg_id"))
         if stored is not None:
             attrs["x-lava.direction"] = json_value(stored)
-        return self.base("message", a, rows, attrs, times, parties, files, body)
+        return self.base("message", a, rows, attrs, times, parties, files, body, missing)
 
     # ------------------------------------------------------------------ tables with their own mapping
     def calllog(self, a: Artifact, row: dict) -> dict:

@@ -185,7 +185,15 @@ def import_ufdr(ufdr: Path, out: Path, schemas: Path, files: str = "all", valida
                 return store(fid, local_path, json.dumps(line))
             return None
 
-        mapper = Mapper(resolve)
+        def describe(file_id):
+            """Name and device path of a tagged file without content, for missing_files."""
+            row = table.get(file_id)
+            if not row or row[3]:
+                return None
+            line = json.loads(row[2])
+            return {"name": line.get("name"), "original_path": line.get("original_path")}
+
+        mapper = Mapper(resolve, describe)
         counts = {}
         demoted: dict[str, int] = {}
         last = time.time()
@@ -200,8 +208,9 @@ def import_ufdr(ufdr: Path, out: Path, schemas: Path, files: str = "all", valida
                     if files == "all":
                         table.flush()
                         store(fid, local, line_json)
-                else:
+                else:   # kept so that an attachment pointing to it can name it in missing_files
                     stats["files_without_content"] += 1
+                    table.add(fid, None, line_json, None)
                 continue
             try:
                 recs = list(mapper.records(kind, item, ctx))
@@ -226,6 +235,8 @@ def import_ufdr(ufdr: Path, out: Path, schemas: Path, files: str = "all", valida
                     counts[rec["type"]] = counts.get(rec["type"], 0) + 1
         for reason, n in sorted(demoted.items()):
             w.log("warning", f"{n} record(s) kept as other: {reason}")
+        for reason, n in sorted(mapper.missing.items()):
+            w.log("info", f"{n} missing file(s) listed, reason {reason}")
         for msg in mapper.warnings[:1000]:
             w.log("warning", msg)
         if len(mapper.warnings) > 1000:
@@ -235,7 +246,7 @@ def import_ufdr(ufdr: Path, out: Path, schemas: Path, files: str = "all", valida
         t_commit = time.time()
     stats.update(device=device_id, extractions=len(src.extractions))
     stats.update(records=w.n_records, rejected=w.n_rejected, files_stored=w.n_files, mapped_by_type=counts,
-                 kept_as_other=demoted, report_version=src.project.get("reportVersion"))
+                 kept_as_other=demoted, missing_files=mapper.missing, report_version=src.project.get("reportVersion"))
     stats["commit_s"] = round(time.time() - t_commit, 1)
     stats["total_s"] = round(time.time() - t0, 1)
     return stats
