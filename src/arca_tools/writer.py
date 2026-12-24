@@ -185,8 +185,13 @@ class PackageWriter:
         """Add a device to the run (spec 3). Allowed until commit, before the first line that names it."""
         if any(d["device_id"] == device["device_id"] for d in self.devices):
             raise ValueError(f"device_id {device['device_id']!r} listed twice")
-        self.devices.append({"device_id": device["device_id"], "label": device.get("label"),
-                             "identifiers": device.get("identifiers") or None})
+        entry = {"device_id": device["device_id"], "label": device.get("label"),
+                 "identifiers": device.get("identifiers") or None}
+        for key in ("evidence_ref", "parent_device_id"):
+            if device.get(key) is not None:
+                entry[key] = device[key]
+        entry.update({k: v for k, v in device.items() if k.startswith("x-")})   # lab-specific fields
+        self.devices.append(entry)
 
     def _device_error(self, device_id) -> str | None:
         """Spec 3 / 8.5: device_id must be a listed device; required with several devices."""
@@ -336,6 +341,11 @@ class PackageWriter:
         return False
 
     def commit(self) -> dict:
+        ids = {d["device_id"] for d in self.devices}
+        for d in self.devices:   # spec 3: a parent is another device of the package (here: of this run)
+            parent = d.get("parent_device_id")
+            if parent is not None and (parent == d["device_id"] or parent not in ids):
+                raise ValueError(f"parent_device_id {parent!r} of {d['device_id']!r} is not another device of the run")
         self._drain()
         self._flush()
         if self.rec_fh:

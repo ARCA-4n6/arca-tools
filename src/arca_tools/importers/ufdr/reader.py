@@ -101,12 +101,18 @@ class UfdrSource:
         self.project: dict = {}
         self.extractions: dict[str, dict] = {}
         self.xml_device_info: list[tuple[str, str, str | None]] = []   # (name, value, sourceExtraction)
+        self.case_info: list[tuple[str, str]] = []                      # <caseInformation> fields (name, value)
         self.tagged_files_done = False
         self._read_header()
 
     def _read_header(self) -> None:
-        """Root attributes (reportVersion, id), the extractions (<sourceExtractions>/<extractionInfo>) and the
-        'Device Info' metadata, all of which precede <taggedFiles> and <decodedData>; stops there.
+        """Root attributes (reportVersion, id), the extractions (<sourceExtractions>/<extractionInfo>), the
+        'Device Info' metadata and <caseInformation>, all of which precede <taggedFiles> and <decodedData>; stops
+        there (as sauce.py does; UFEDLib reads metadata until <decodedData>).
+
+        <caseInformation>: every descendant with a name attribute is one field, its text the value (as UFEDLib
+        CaseInformation.cs reads it). Field names are whatever the examiner's UFED/PA wrote, e.g. "Case number",
+        "Evidence number" in Cellebrite reports; they are taken as they are.
 
         A UFDR can hold several extractions, e.g. a phone and its SIM card. Models and tagged files name theirs
         in the attribute extractionId, Device Info items in sourceExtraction (checked 2026-12-21 against IPED
@@ -125,6 +131,10 @@ class UfdrSource:
                 depth -= 1
                 if tag == "extractionInfo":
                     self.extractions[el.get("id")] = dict(el.attrib)
+                elif tag == "caseInformation" and depth == 1:
+                    self.case_info = [(x.get("name"), "".join(x.itertext()).strip()) for x in el.iter()
+                                      if x is not el and x.get("name")]
+                    el.clear()
                 elif tag == "metadata" and depth == 1 and el.get("section") == "Device Info":
                     self.xml_device_info = [(i.get("name"), _text(i) or "", i.get("sourceExtraction"))
                                             for i in el.iter() if local(i.tag) == "item"]
@@ -187,7 +197,7 @@ class UfdrSource:
                     chat["streamed"] = chat.get("streamed", 0) + 1
                     yield "message", to_model(el), chat
                     parent.remove(el)
-                elif tag == "metadata" and depth == 1:
+                elif tag in ("metadata", "caseInformation") and depth == 1:
                     el.clear()   # read by _read_header
 
     def device_info(self) -> tuple[list[tuple[str, str, str | None]], str]:

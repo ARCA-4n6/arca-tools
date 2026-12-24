@@ -148,6 +148,10 @@ def main(argv=None) -> int:
     ap.add_argument("--device-db", action="store_true", help="write DbData/database.db with pg_dump (test machines only)")
     ap.add_argument("--sim", action="store_true",
                     help="add a second extraction (SIM card, extractionId 1) that holds the contacts")
+    ap.add_argument("--sd", action="store_true",
+                    help="add a third extraction (memory card, extractionId 2, no Device Info) holding the filler files")
+    ap.add_argument("--case", action="store_true", help="write <caseInformation> with case and evidence number")
+    ap.add_argument("--no-device-info", action="store_true", help="write no Device Info section (e.g. a memory card)")
     ap.add_argument("--unassigned", action="store_true", help="write the last contact without extractionId")
     ap.add_argument("--seed", type=int, default=1)
     a = ap.parse_args(argv)
@@ -159,6 +163,7 @@ def main(argv=None) -> int:
     owner = "+999 0000000"
     files_xml: list[str] = []
     payloads: list[tuple[str, bytes]] = []   # (local path in the ZIP, content)
+    file_extraction = ["0"]                  # extractionId written on tagged files
 
     def tagged(category: str, name: str, device_path: str, data: bytes, when: datetime.datetime) -> tuple[str, str]:
         fid = ids.uuid()
@@ -166,7 +171,7 @@ def main(argv=None) -> int:
         payloads.append((local.replace("\\", "/"), data))
         files_xml.append(
             f'<file fs="Data" fsid="{ids.uuid()}" path={quoteattr(device_path)} size="{len(data)}" id="{fid}" '
-            f'extractionId="0" deleted="Intact" embedded="false" isrelated="False">'
+            f'extractionId="{file_extraction[0]}" deleted="Intact" embedded="false" isrelated="False">'
             f'<accessInfo><timestamp name="CreationTime">{when.isoformat(timespec="milliseconds")}</timestamp>'
             f'<timestamp name="ModifyTime">{when.isoformat(timespec="milliseconds")}</timestamp></accessInfo>'
             f'<metadata section="File"><item name="Local Path"><![CDATA[{local}]]></item>'
@@ -272,6 +277,7 @@ def main(argv=None) -> int:
                 mf.write("</modelType>\n")
         n_attach = len(payloads)
         fillers = []
+        file_extraction[0] = "2" if a.sd else "0"
         for i in range(a.filler_files):
             when = BASE_TIME - datetime.timedelta(hours=i)
             name = f"file{i:07d}.bin"
@@ -289,10 +295,19 @@ def main(argv=None) -> int:
               'type="FileSystem" deviceName="Synthetic phone" fullName="Synthetic phone" index="0" IsPartialData="False" />'
               + ('<extractionInfo id="1" name="SIM" isCustomName="False" type="SIM" deviceName="SIM" '
                  'fullName="Synthetic SIM card" index="1" IsPartialData="False" />' if a.sim else "")
+              + ('<extractionInfo id="2" name="SD Card" isCustomName="False" type="FileSystem" deviceName="SD Card" '
+                 'fullName="Synthetic memory card" index="2" IsPartialData="False" />' if a.sd else "")
               + '</sourceExtractions>\n')
             info_items = [("0", "DeviceInfoSelectedManufacturer", "Synthetic"), ("0", "IMEI", "000000000000000")]
             if a.sim:
                 info_items.append(("1", "ICCID", "89000000000000000000"))
+            if a.case:   # structure as UFEDLib CaseInformation.cs reads it; labels as in Cellebrite reports
+                w('<caseInformation>' + "".join(
+                    f'<field name="{n}" isSystem="False"><![CDATA[{v}]]></field>'
+                    for n, v in (("Case number", "SYNTH-CASE-0001"), ("Evidence number", "SYNTH-EX-0001"),
+                                 ("Examiner name", "Synthetic Examiner"))) + '</caseInformation>\n')
+            if a.no_device_info:
+                info_items = []
             w('<metadata section="Device Info">' + "".join(
                 f'<item id="{ids.uuid()}" name="{n}" sourceExtraction="{e}"><![CDATA[{v}]]></item>'
                 for e, n, v in info_items) + "</metadata>\n")

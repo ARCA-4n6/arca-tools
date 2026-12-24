@@ -2,7 +2,13 @@
 """ARCA v0.1 package -> LAVA output folder (_lava_artifacts.db, _lava_data.lava, media/), LAVA schema v2.
 
 Usage: arca-export-lava <package.arca> <out folder> [--types message,call,contact,location,other]
-                             [--no-media] [--no-file-list]
+                             [--no-media] [--no-file-list] [--operator NAME] [--target-description TEXT]
+                             [--journal-writer WRITER_ID]
+
+Every export writes an export receipt (arca-spec section 7) into the output folder: arca-export-receipt.json
+(what was exported, from which runs, devices and exhibit numbers, by whom, when, SHA-256 of every output file)
+and arca-export-records.txt (the exported record ids, sorted). With --journal-writer the receipt is also
+appended to the package journal as an export.done event; otherwise the package is not touched.
 
 The package is opened read-only. Records are streamed from the containers (records*.jsonl) in one pass, so
 the optional position index index.sqlite is not needed; file content is found through the ZIP central
@@ -276,7 +282,7 @@ def flat(rec: dict, pkg: "ArcaPackage") -> dict:
     prov = rec.get("provenance") or {}
     dev_id = rec.get("device_id") or pkg.only_device.get(rec.get("run_id"))
     dev = pkg.devices.get(dev_id) or {}
-    return {"record_id": rec["record_id"],
+    return {"record_id": rec["record_id"], "run_id": rec.get("run_id"), "device_id": dev_id,
             "device": (f"{dev.get('label')} ({dev_id})" if dev.get("label") else dev_id), "text": rec.get("text"), "attrs": rec.get("attrs") or {},
             "raw": rec.get("raw"), "tool": prov.get("tool"),
             "locator": rec.get("locator"),
@@ -287,11 +293,13 @@ def flat(rec: dict, pkg: "ArcaPackage") -> dict:
 
 
 def export(pkg_path: Path, out: Path, types=("message", "call", "contact", "location", "other"), media: bool = True,
-           file_list: bool = True, progress=print) -> dict:
+           file_list: bool = True, progress=print, operator: str | None = None, target_description: str | None = None,
+           journal_writer: str | None = None) -> dict:
     t0 = time.time()
     pkg = ArcaPackage(pkg_path)
     lw = LavaWriter(out, str(pkg_path))
     names = FileNames(out / ".arca-file-names.sqlite", pkg.file_names())
+    trail = ExportTrail(names.db)   # what is exported, for the receipt (spec 7)
     lw.data["case_data"] = {"ARCA package": pkg.manifest.get("title"), "ARCA package id": pkg.manifest.get("package_id")}
     counts: dict[tuple[str, str], int] = {}
     tables: dict[str, tuple[str, list[str], str]] = {}
@@ -334,6 +342,7 @@ def export(pkg_path: Path, out: Path, types=("message", "call", "contact", "loca
                            "not parsed yet", unix(created) or 0, unix(modified) or 0, 0))
             lw.media_items.add(media_id)
             stats["media_files"] += 1
+        trail.file(sha)
         ref = hashlib.sha1(f"{media_id}-{artifact_name}-{name}".encode()).hexdigest()
         lw.db.execute("INSERT OR IGNORE INTO _lava_media_references VALUES (?,?,?,?,?)",
                       (ref, media_id, "arca_message", artifact_name, name))
@@ -412,17 +421,127 @@ def export(pkg_path: Path, out: Path, types=("message", "call", "contact", "loca
         if h is None:
             skipped[rec.get("type")] = skipped.get(rec.get("type"), 0) + 1
             continue
-        h(flat(rec, pkg))
+        fr = flat(rec, pkg)
+        trail.record(fr)
+        h(fr)
     for k, rows in buffers.items():
         t, cols, _ = tables[k]
         lw.insert(t, len(cols), rows)
     if file_list:   # every stored file name of the package, as the LEAPPs list the files they found
         lw.db.executemany("INSERT INTO _file_path_list(file_path, sha256, kind) VALUES (?,?,'file')", names.all_paths())
-    names.close()
     lw.finish(counts)
+    receipt = write_receipt(pkg, out, trail, operator=operator, target_description=target_description,
+                            criteria={"types": list(types), "media": media})
+    names.close()
+    if journal_writer:
+        append_export_event(pkg_path, journal_writer, operator or "unknown", receipt)
     stats.update(rows=sum(counts.values()), artifacts=len(tables), skipped_types=skipped,
-                 total_s=round(time.time() - t0, 1))
+                 receipt_id=receipt["receipt_id"], total_s=round(time.time() - t0, 1))
     return stats
+
+
+RECEIPT_NAME, RECORD_LIST_NAME = "arca-export-receipt.json", "arca-export-records.txt"
+
+
+class ExportTrail:
+    """Exported record ids and files per (run, device), kept in the temporary SQLite file, not in memory."""
+
+    def __init__(self, db: sqlite3.Connection):
+        self.db = db
+        db.execute("CREATE TABLE exp_rec (record_id TEXT, run_id TEXT, device_id TEXT)")
+        db.execute("CREATE TABLE exp_file (run_id TEXT, device_id TEXT, sha256 TEXT, "
+                   "PRIMARY KEY (run_id, device_id, sha256))")
+        self.current = (None, None)
+        self.rows: list = []
+
+    def record(self, r: dict) -> None:
+        self.current = (r["run_id"], r["device_id"])
+        self.rows.append((r["record_id"], *self.current))
+        if len(self.rows) >= 5000:
+            self.flush()
+
+    def file(self, sha: str) -> None:
+        self.db.execute("INSERT OR IGNORE INTO exp_file VALUES (?,?,?)", (*self.current, sha))
+
+    def flush(self) -> None:
+        self.db.executemany("INSERT INTO exp_rec VALUES (?,?,?)", self.rows)
+        self.rows = []
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(CHUNK), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def write_receipt(pkg: "ArcaPackage", out: Path, trail: ExportTrail, operator=None, target_description=None,
+                  criteria=None) -> dict:
+    """Export receipt (arca-spec section 7, export-receipt.schema.json) next to the output."""
+    from ..canon import canon
+    from ..writer import uuid7, utc_now
+    trail.flush()
+    db = trail.db
+    h = hashlib.sha256()
+    with open(out / RECORD_LIST_NAME, "w", encoding="utf-8", newline="\n") as f:
+        for (rid,) in db.execute("SELECT record_id FROM exp_rec ORDER BY record_id"):
+            f.write(rid + "\n")
+            h.update((rid + "\n").encode())
+    runs = {r["run_id"]: r for r in pkg.manifest["runs"]}
+    files_per = dict(((run, dev), n) for run, dev, n in
+                     db.execute("SELECT run_id, device_id, count(*) FROM exp_file GROUP BY run_id, device_id"))
+    sources = []
+    for run_id, dev_id, n in db.execute("SELECT run_id, device_id, count(*) FROM exp_rec GROUP BY run_id, device_id "
+                                        "ORDER BY run_id, device_id"):
+        dev = pkg.devices.get(dev_id) or {}
+        run = runs.get(run_id) or {}
+        sources.append({"run_id": run_id, "device_id": dev_id, "evidence_ref": dev.get("evidence_ref"),
+                        "parent_device_id": dev.get("parent_device_id"), "records": n,
+                        "files": files_per.get((run_id, dev_id), 0),
+                        "inputs": [{"name": i["name"], "sha256": i["sha256"]} for i in run.get("inputs") or ()]})
+    skip = {RECEIPT_NAME, RECORD_LIST_NAME, ".arca-file-names.sqlite"}
+    outputs = [{"path": p.relative_to(out).as_posix(), "size": p.stat().st_size, "sha256": _sha256_file(p)}
+               for p in sorted(out.rglob("*")) if p.is_file() and p.relative_to(out).as_posix() not in skip]
+    receipt = {"format": "arca-export-receipt", "format_version": "0.1", "receipt_id": uuid7(),
+               "package_id": pkg.manifest["package_id"], "package_title": pkg.manifest.get("title"),
+               "package_entry_hash": pkg.manifest["runs"][-1]["entry_hash"], "exported_utc": utc_now(),
+               "operator": operator, "exporter": {"name": NAME, "version": VERSION},
+               "target": {"format": "lava", "format_version": "2", "description": target_description},
+               "selection": {"records": sum(s["records"] for s in sources),
+                             "files": db.execute("SELECT count(DISTINCT sha256) FROM exp_file").fetchone()[0],
+                             "criteria": criteria, "record_list": {"name": RECORD_LIST_NAME, "sha256": h.hexdigest()}},
+               "sources": sources, "outputs": outputs}
+    (out / RECEIPT_NAME).write_text(canon(receipt) + "\n", encoding="utf-8")
+    return receipt
+
+
+def append_export_event(pkg_path: Path, writer_id: str, author: str, receipt: dict) -> None:
+    """export.done journal event with the receipt as payload (arca-spec 7). The journal is the only part of a
+    package that may change after creation, and only by appending to this writer's own file."""
+    from ..canon import sha256_canon
+    from ..writer import uuid7, utc_now
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", writer_id):
+        raise ValueError(f"writer id {writer_id!r} is not a valid journal file name")
+    folder = pkg_path / "journal"
+    folder.mkdir(exist_ok=True)
+    path = folder / f"{writer_id}.jsonl"
+    seq, prev = 1, None
+    if path.exists():
+        last = None
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                if line.strip():
+                    last = json.loads(line)
+        if last:
+            seq, prev = last["seq"] + 1, last["hash"]
+    event = {"event_id": uuid7(), "package_id": receipt["package_id"], "writer_id": writer_id, "seq": seq,
+             "author": author, "ts_utc": utc_now(), "kind": "export.done", "target": {"export": receipt["receipt_id"]},
+             "payload": receipt, "visibility": "all", "prev_hash": prev}
+    event["hash"] = sha256_canon(event)
+    from ..canon import canon
+    with open(path, "a", encoding="utf-8", newline="\n") as f:
+        f.write(canon(event) + "\n")
 
 
 def main(argv=None) -> int:
@@ -432,8 +551,14 @@ def main(argv=None) -> int:
     ap.add_argument("--types", default="message,call,contact,location,other")
     ap.add_argument("--no-media", action="store_true")
     ap.add_argument("--no-file-list", action="store_true")
+    ap.add_argument("--operator", help="who exports; goes into the export receipt")
+    ap.add_argument("--target-description", help="free text for the receipt, e.g. where the output is handed over")
+    ap.add_argument("--journal-writer", metavar="WRITER_ID",
+                    help="also append an export.done event with the receipt to journal/<WRITER_ID>.jsonl of the package")
     a = ap.parse_args(argv)
-    print(json.dumps(export(a.package, a.out, tuple(a.types.split(",")), not a.no_media, not a.no_file_list), indent=2))
+    print(json.dumps(export(a.package, a.out, tuple(a.types.split(",")), not a.no_media, not a.no_file_list,
+                            operator=a.operator, target_description=a.target_description,
+                            journal_writer=a.journal_writer), indent=2))
     return 0
 
 

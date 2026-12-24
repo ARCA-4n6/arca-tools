@@ -4,11 +4,11 @@
 Usage: arca-import-ufdr <in.ufdr> <out.arca> --schemas <arca-spec>/schemas/0.1
                                [--files all|referenced] [--validate] [--no-index] [--workers N]
                                [--title TEXT] [--operator NAME] [--device-id ID] [--device-label TEXT]
-                               [--device-map EXTRACTION_ID=DEVICE_ID ...]
+                               [--evidence-ref REF]
 
-One ARCA device per UFDR extraction (spec 3): a UFDR can hold several, e.g. a phone and its SIM card. Records
-and file names carry the device of their extractionId; items without a known extractionId are not guessed but
-go to an extra device '<device-id>-unassigned'.
+One UFDR is one device (spec 3), even if it holds several extractions (e.g. logical, file system, SIM). Every
+record keeps the extraction it came from as x-ufed.extraction_id. The evidence number of <caseInformation> becomes
+the device's evidence_ref (--evidence-ref overrides it); all case fields are kept as x-ufed.case.*.
 
 The UFDR file is only read. Tagged files with content (a 'Local Path' that exists in the ZIP) are stored
 byte-identical under their SHA-256 with one files.jsonl line each (original path, file system times, deleted
@@ -90,6 +90,11 @@ def file_line(fd: dict) -> dict:
     return line
 
 
+# <caseInformation> field names that hold the exhibit number, compared in lowercase. "Evidence number" is the
+# label in Cellebrite reports (seen in published UFED reports); other names are not guessed.
+EVIDENCE_FIELDS = {"evidence number"}
+
+
 def describe_extraction(ex: dict) -> str:
     """Label of an extraction, e.g. 'SIM [SIM] - Synthetic SIM'."""
     parts = [ex.get("name") or ex.get("type") or f"extraction {ex.get('id')}"]
@@ -101,39 +106,22 @@ def describe_extraction(ex: dict) -> str:
     return " ".join(parts)
 
 
-def plan_devices(extractions: dict, entries: list, base_id: str, base_label: str | None,
-                 device_map: dict[str, str]) -> tuple[list[dict], dict]:
-    """ARCA devices for the extractions of a UFDR (spec 3): one device per extraction.
-
-    One extraction (or none listed): one device with base_id. Several: device_map[extraction id] or
-    '<base_id>-x<extraction id>'. Device info entries go to the device of their sourceExtraction; entries
-    without one go to every device only if there is a single device. Returns (devices, extraction id -> id)."""
-    def identifiers(eid, single):
-        ids: dict[str, str] = {}
-        for name, value, src in entries:
-            if src == eid or (single and src is None):
-                ids[name] = f"{ids[name]}, {value}" if name in ids else value   # names repeat, e.g. ICCID
-        return ids or None
-    if len(extractions) <= 1:
-        eid = next(iter(extractions), None)
-        ex = extractions.get(eid) or {}
-        dev = {"device_id": device_map.get(eid, base_id) if eid else base_id,
-               "label": base_label or (describe_extraction(ex) if ex else None), "identifiers": identifiers(eid, True)}
-        return [dev], {eid: dev["device_id"]} if eid else {}
-    devices, mapping = [], {}
-    for eid, ex in extractions.items():
-        did = device_map.get(eid) or f"{base_id}-x{eid}"
-        label = describe_extraction(ex)
-        devices.append({"device_id": did, "label": f"{base_label}: {label}" if base_label else label,
-                        "identifiers": identifiers(eid, False)})
-        mapping[eid] = did
-    return devices, mapping
+def plan_device(extractions: dict, entries: list, device_id: str, label: str | None) -> dict:
+    """The one ARCA device of a UFDR (Kalinko 2026-12-21: one UFDR = one device). Identifiers: every Device Info
+    entry of every extraction, as stored; names that repeat (e.g. ICCID) get their values joined."""
+    ids: dict[str, str] = {}
+    for name, value, _src in entries:
+        if name:
+            ids[name] = f"{ids[name]}, {value}" if name in ids and value not in ids[name].split(", ") else value
+    labels = [describe_extraction(ex) for ex in extractions.values()]
+    return {"device_id": device_id, "label": label or (" + ".join(labels) if labels else None),
+            "identifiers": ids or None}
 
 
 def import_ufdr(ufdr: Path, out: Path, schemas: Path, files: str = "all", validate: bool = False, index: bool = True,
                 title: str | None = None, operator: str | None = None,
                 device_id: str = "dev-01", device_label: str | None = None, workers: int = 0, progress=print,
-                device_map: dict[str, str] | None = None) -> dict:
+                evidence_ref: str | None = None) -> dict:
     t0 = time.time()
     src = UfdrSource(ufdr)
     size = ufdr.stat().st_size
@@ -141,35 +129,29 @@ def import_ufdr(ufdr: Path, out: Path, schemas: Path, files: str = "all", valida
     ufdr_sha = sha256_file(ufdr)
     t_hash = time.time() - t0
     entries, dev_source = src.device_info()
-    devices, device_for = plan_devices(src.extractions, entries, device_id, device_label, device_map or {})
+    device = plan_device(src.extractions, entries, device_id, device_label)
+    case = {}
+    for name, value in src.case_info:   # names can repeat; values joined
+        if name and value:
+            case[name] = f"{case[name]}, {value}" if name in case else value
+    # the operator's value wins; otherwise the evidence number the UFDR carries
+    ref = evidence_ref or next((case[k] for k in case if k.strip().lower() in EVIDENCE_FIELDS), None)
+    if ref:
+        device["evidence_ref"] = ref
+    for name, value in case.items():   # kept as stored, e.g. x-ufed.case.case_number
+        key = re.sub(r"[^a-z0-9_]+", "_", name.strip().lower()).strip("_")
+        if key:
+            device["x-ufed.case." + key] = value
     stats = {"hash_s": round(t_hash, 1), "files_tagged": 0, "files_without_content": 0, "deferred": 0}
     with tempfile.TemporaryDirectory(prefix="ufdr-") as tmp, PackageWriter(
             out, schemas, title=title or f"UFDR import {ufdr.name}", plugin=PLUGIN,
             tool={"name": "Cellebrite UFDR", "version": src.project.get("reportVersion")}, host=HOST,
             inputs=[{"name": ufdr.name, "size": size, "sha256": ufdr_sha, "md5": None, "sha1": None}],
-            devices=devices, operator=operator, validate=validate, index=index,
+            devices=[device], operator=operator, validate=validate, index=index,
             workers=workers) as w:
         w.log("info", f"device info from {dev_source}: {len(entries)} entries")
-        w.log("info", f"{len(src.extractions)} extraction(s) -> devices " + ", ".join(d["device_id"] for d in devices))
-        unassigned = {"n": 0}
-
-        def device_of(attrs: dict, ctx_attrs: dict | None = None) -> str | None:
-            """Device of a model or tagged file by its extractionId (nested items inherit from the chat).
-            None with a single device: the record then belongs to the run's only device (spec 3)."""
-            if len(devices) == 1:   # one extraction: everything in the UFDR belongs to it
-                return None
-            eid = attrs.get("extractionId") or (ctx_attrs or {}).get("extractionId")
-            dev = device_for.get(eid)
-            if dev is None:   # no or unknown extractionId: never guessed, collected under an extra device
-                unassigned["n"] += 1
-                dev = f"{device_id}-unassigned"
-                if dev not in device_for.values():
-                    device_for[None] = dev
-                    w.add_device({"device_id": dev, "label": "Not assigned to an extraction by the UFDR",
-                                  "identifiers": None})
-                    w.log("warning", "items without a known extractionId go to device " + dev)
-            return dev
-
+        w.log("info", f"{len(src.extractions)} extraction(s), one device {device_id}; extraction ids stay in "
+                      "x-ufed.extraction_id")
         table = FileTable(Path(tmp) / "files.sqlite")
         deferred_path = Path(tmp) / "deferred.jsonl"
         deferred = open(deferred_path, "w", encoding="utf-8")
@@ -179,7 +161,6 @@ def import_ufdr(ufdr: Path, out: Path, schemas: Path, files: str = "all", valida
             mime = None
             sha = w.add_file(lambda: src.open_member(local_path), src.member_size(local_path), mime)
             line.update(sha256=sha, size=src.member_size(local_path))
-            line = {k: v for k, v in line.items() if not (k == "device_id" and v is None)}
             w.add_file_name(line)
             table.set_sha(file_id, sha)
             return sha
@@ -211,7 +192,7 @@ def import_ufdr(ufdr: Path, out: Path, schemas: Path, files: str = "all", valida
                 stats["files_tagged"] += 1
                 local = item["items"].get("Local Path")
                 fid = item["attrs"].get("id")
-                line_json = json.dumps(dict(file_line(item), device_id=device_of(item["attrs"])))
+                line_json = json.dumps(file_line(item))
                 if local and src.has_member(local):
                     table.add(fid, local.replace("\\", "/"), line_json, None)
                     if files == "all":
@@ -226,10 +207,7 @@ def import_ufdr(ufdr: Path, out: Path, schemas: Path, files: str = "all", valida
                 stats["deferred"] += 1
                 deferred.write(json.dumps([kind, item, ctx and {"attrs": ctx["attrs"], "fields": ctx["fields"]}]) + "\n")
                 continue
-            dev = device_of(item["attrs"], ctx and ctx["attrs"])
             for rec in recs:
-                if dev:
-                    rec["device_id"] = dev
                 w.add_record(rec)
                 counts[rec["type"]] = counts.get(rec["type"], 0) + 1
             if time.time() - last > 10:
@@ -239,10 +217,7 @@ def import_ufdr(ufdr: Path, out: Path, schemas: Path, files: str = "all", valida
         with open(deferred_path, encoding="utf-8") as fh:   # models that referred to files listed after them
             for line in fh:
                 kind, item, ctx = json.loads(line)
-                dev = device_of(item["attrs"], ctx and ctx["attrs"])
                 for rec in mapper.records(kind, item, ctx):
-                    if dev:
-                        rec["device_id"] = dev
                     w.add_record(rec)
                     counts[rec["type"]] = counts.get(rec["type"], 0) + 1
         for msg in mapper.warnings[:1000]:
@@ -252,7 +227,7 @@ def import_ufdr(ufdr: Path, out: Path, schemas: Path, files: str = "all", valida
         if stats["files_without_content"]:
             w.log("info", f"{stats['files_without_content']} tagged files have no content in the UFDR")
         t_commit = time.time()
-    stats.update(devices=[d["device_id"] for d in w.devices], unassigned=unassigned["n"])
+    stats.update(device=device_id, extractions=len(src.extractions))
     stats.update(records=w.n_records, rejected=w.n_rejected, files_stored=w.n_files, mapped_by_type=counts,
                  report_version=src.project.get("reportVersion"))
     stats["commit_s"] = round(time.time() - t_commit, 1)
@@ -277,14 +252,12 @@ def main(argv=None) -> int:
     ap.add_argument("--operator")
     ap.add_argument("--device-id", default="dev-01")
     ap.add_argument("--device-label")
-    ap.add_argument("--device-map", action="append", default=[], metavar="EXTRACTION_ID=DEVICE_ID",
-                    help="device id for one extraction of a multi-extraction UFDR (repeatable); "
-                         "default <device-id>-x<extraction id>")
+    ap.add_argument("--evidence-ref", help="exhibit number of the device; default: 'Evidence number' of the UFDR")
     a = ap.parse_args(argv)
     stats = import_ufdr(a.ufdr, a.out, a.schemas, a.files, a.validate, not a.no_index, a.title,
                         a.operator, a.device_id, a.device_label,
                         a.workers if a.workers is not None else (max(0, (os.cpu_count() or 1) - 1) if a.validate else 0),
-                        device_map=dict(x.split("=", 1) for x in a.device_map))
+                        evidence_ref=a.evidence_ref)
     print(json.dumps(stats, indent=2))
     return 0
 

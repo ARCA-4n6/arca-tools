@@ -31,7 +31,7 @@ pip install -e . -r requirements-dev.txt
 arca-import-ufdr case.ufdr case.arca --schemas <arca-spec>/schemas/0.1 [--validate] [--no-index] [--workers N]
                  [--files all|referenced]
 arca-validate --full --schemas <arca-spec>/schemas case.arca
-arca-export-lava case.arca case_lava
+arca-export-lava case.arca case_lava [--operator NAME] [--journal-writer WRITER_ID]
 ARCA_SPEC=<arca-spec> python -m pytest
 ```
 
@@ -41,12 +41,19 @@ number of CPUs minus one with `--validate` and to 0 without it: without validati
 processes costs more than it saves. The position index `index.sqlite` (spec 5.1) is written by default and can
 be left out with `--no-index`; the LAVA exporter does not need it.
 
-A UFDR can hold several extractions, for example a phone and its SIM card. The importer makes one ARCA device per
-extraction (`<device-id>-x<extraction id>`, or the id given with `--device-map 1=EXH-02`) and writes `device_id`
-on every record and file name from the item's `extractionId`. Device info entries go to the device named in their
-`sourceExtraction`. Items without a known `extractionId` are not guessed: they go to an extra device
-`<device-id>-unassigned`, and the log says so. With a single extraction there is one device and records carry no
-`device_id`. The LAVA export shows the device in the column `Device`.
+A UFDR is one device, even if it holds several extractions (e.g. logical, file system, SIM). The device comes from
+the UFDR itself; the person running the import does not need to know anything about it. Its identifiers are all
+Device Info entries as stored; a memory card that brings none simply has no identifiers. The evidence number of
+`<caseInformation>` (field "Evidence number") becomes `evidence_ref`, and all case fields are kept as
+`x-ufed.case.<name>`; `--evidence-ref` only overrides. Every record keeps the extraction it came from as
+`x-ufed.extraction_id`. The LAVA export shows the device in the column `Device`. The writer itself accepts several
+devices per run (arca-spec section 3) for sources where one input holds several devices.
+
+Every LAVA export writes an export receipt (arca-spec section 7) into the output folder:
+`arca-export-receipt.json` with the exported counts, the runs, devices, exhibit numbers and input hashes they come
+from, operator, time and the SHA-256 of every output file, plus `arca-export-records.txt` with the exported record
+ids. `--journal-writer WRITER_ID` also appends the receipt as an `export.done` event to the package journal, the
+only part of a package that may change after creation. A case management system can read the receipt as it is.
 
 ## Sources checked for the UFDR format (2026-12-21)
 

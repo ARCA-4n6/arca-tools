@@ -61,36 +61,79 @@ def test_import_valid(arca_spec, ufdr, tmp_path, workers, validate_at_commit, in
         assert r["raw"] and r["provenance"]["locator"].startswith("report.xml;model=")
 
 
-def test_multi_extraction_devices(arca_spec, tmp_path):
-    """A UFDR with phone and SIM extraction: one device each, nothing guessed for items without extractionId."""
+def test_ufdr_is_one_device(arca_spec, tmp_path):
+    """A UFDR with phone, SIM and memory card extractions is one device (Kalinko 2026-12-21); every record keeps
+    its extraction id. Identifiers: all Device Info entries; the memory card brings none."""
     from arca_validate import validate
     from arca_tools.exporters.lava import export
     from arca_tools.importers.ufdr.importer import import_ufdr
     src = tmp_path / "sim.ufdr"
-    make_ufdr(src, "--sim", "--unassigned", "--chats", "2", "--messages-per-chat", "3", "--attachment-every", "2")
+    make_ufdr(src, "--sim", "--sd", "--chats", "2", "--messages-per-chat", "3", "--attachment-every", "2")
     out = tmp_path / "p.arca"
     stats = import_ufdr(src, out, arca_spec / "schemas" / "0.1", progress=lambda m: None)
-    assert stats["rejected"] == 0
+    assert stats["rejected"] == 0 and stats["extractions"] == 3
     report = validate(out, full=True, schema_root=arca_spec / "schemas")
     assert report.valid, report.to_text()
-    run = json.loads((out / "manifest.json").read_text())["runs"][0]
-    devices = {d["device_id"]: d for d in run["devices"]}
-    assert set(devices) == {"dev-01-x0", "dev-01-x1", "dev-01-unassigned"}
-    assert devices["dev-01-x1"]["identifiers"] == {"ICCID": "89000000000000000000"}
-    assert "IMEI" in devices["dev-01-x0"]["identifiers"]
-    by_type: dict = {}
-    for r in records(out):
-        by_type.setdefault(r["type"], []).append(r["device_id"])
-    assert sorted(by_type["contact"]) == ["dev-01-unassigned", "dev-01-x1", "dev-01-x1"]
-    assert set(by_type["message"]) == set(by_type["call"]) == {"dev-01-x0"}
-    with zipfile.ZipFile(next((out / "containers").glob("*.zip"))) as z:
-        lines = [json.loads(x) for x in z.read("files.jsonl").splitlines()]
-    assert lines and {x["device_id"] for x in lines} == {"dev-01-x0"}
+    devices = json.loads((out / "manifest.json").read_text())["runs"][0]["devices"]
+    assert len(devices) == 1 and devices[0]["device_id"] == "dev-01"
+    assert devices[0]["identifiers"] == {"DeviceInfoSelectedManufacturer": "Synthetic", "IMEI": "000000000000000",
+                                         "ICCID": "89000000000000000000"}
+    recs = records(out)
+    assert all("device_id" not in r for r in recs)
+    by_type = {}
+    for r in recs:
+        by_type.setdefault(r["type"], set()).add(r["attrs"]["x-ufed.extraction_id"])
+    assert by_type["contact"] == {"1"} and by_type["message"] == {"0"}
     lava = tmp_path / "lava"
     export(out, lava, progress=lambda m: None)
     db = sqlite3.connect(lava / "_lava_artifacts.db")
-    assert {d for (d,) in db.execute("SELECT device FROM arca_contacts")} == {
-        "SIM - Synthetic SIM card (dev-01-x1)", "Not assigned to an extraction by the UFDR (dev-01-unassigned)"}
+    assert {d for (d,) in db.execute("SELECT device FROM arca_contacts")} == {f"{devices[0]['label']} (dev-01)"}
+
+
+def test_device_without_identifiers_and_case_info(arca_spec, tmp_path):
+    """A memory card alone has no IMEI or ICCID: the device needs no identifiers. The evidence number from
+    <caseInformation> fills evidence_ref; case fields are kept as x-ufed.case.*; --evidence-ref overrides."""
+    from arca_validate import validate
+    from arca_tools.importers.ufdr.importer import import_ufdr
+    src = tmp_path / "sd.ufdr"
+    make_ufdr(src, "--case", "--no-device-info")
+    for override, expected in ((None, "SYNTH-EX-0001"), ("OVERRIDE-1", "OVERRIDE-1")):
+        out = tmp_path / f"p-{expected}.arca"
+        import_ufdr(src, out, arca_spec / "schemas" / "0.1", progress=lambda m: None, evidence_ref=override)
+        report = validate(out, full=True, schema_root=arca_spec / "schemas")
+        assert report.valid, report.to_text()
+        dev = json.loads((out / "manifest.json").read_text())["runs"][0]["devices"][0]
+        assert dev["identifiers"] is None and dev["evidence_ref"] == expected
+        assert dev["x-ufed.case.case_number"] == "SYNTH-CASE-0001"
+
+
+def test_export_receipt_and_journal(arca_spec, tmp_path):
+    """The LAVA export leaves a receipt that leads back to device, exhibit number and input hash."""
+    import hashlib
+    from arca_validate import validate
+    from arca_validate.schemas import SchemaSet
+    from arca_tools.exporters.lava import export
+    from arca_tools.importers.ufdr.importer import import_ufdr
+    src = tmp_path / "sim.ufdr"
+    make_ufdr(src, "--sim", "--chats", "2", "--messages-per-chat", "3", "--attachment-every", "2")
+    pkg = tmp_path / "p.arca"
+    import_ufdr(src, pkg, arca_spec / "schemas" / "0.1", progress=lambda m: None, evidence_ref="SYNTH-EX-1")
+    lava = tmp_path / "lava"
+    export(pkg, lava, progress=lambda m: None, operator="analyst01", journal_writer="ws-test")
+    receipt = json.loads((lava / "arca-export-receipt.json").read_text())
+    assert SchemaSet(arca_spec / "schemas" / "0.1").errors("export-receipt.schema.json", receipt) == []
+    [source] = receipt["sources"]
+    assert source["device_id"] == "dev-01" and source["evidence_ref"] == "SYNTH-EX-1"
+    assert source["inputs"][0]["sha256"] == hashlib.sha256(src.read_bytes()).hexdigest()
+    assert receipt["selection"]["records"] == sum(s["records"] for s in receipt["sources"]) == len(records(pkg))
+    for o in receipt["outputs"]:
+        assert hashlib.sha256((lava / o["path"]).read_bytes()).hexdigest() == o["sha256"]
+    listed = (lava / "arca-export-records.txt").read_bytes()
+    assert hashlib.sha256(listed).hexdigest() == receipt["selection"]["record_list"]["sha256"]
+    report = validate(pkg, full=True, schema_root=arca_spec / "schemas")   # journal event is checked too
+    assert report.valid, report.to_text()
+    event = json.loads((pkg / "journal" / "ws-test.jsonl").read_text().splitlines()[-1])
+    assert event["kind"] == "export.done" and event["payload"] == receipt
 
 
 def test_record_ids_stable(arca_spec, ufdr, tmp_path):

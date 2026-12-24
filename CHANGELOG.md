@@ -12,7 +12,12 @@
   is written to the run entry.
 - The LAVA exporter reads records from the containers in one pass and no longer needs the index.
 - `--workers` defaults to 0 without validation.
-- Several devices per run (arca-spec section 3): one device per UFDR extraction, `device_id` on records and
-  `files.jsonl` lines from `extractionId`, device info by `sourceExtraction`, `--device-map`; items without a known
-  extraction go to `<device-id>-unassigned`. The writer checks `device_id` (rejected otherwise). LAVA column `Device`.
+- Devices per run (arca-spec section 3): the writer takes a list of devices and checks `device_id` on records and
+  `files.jsonl` lines (rejected otherwise). A UFDR is one device; identifiers from all Device Info entries,
+  extraction kept as `x-ufed.extraction_id`. LAVA column `Device`.
+- Evidence number and case fields from `<caseInformation>` (`evidence_ref`, `x-ufed.case.*`); `--evidence-ref`
+  overrides.
+- Synthetic UFDR generator: `--sd` (memory card extraction), `--case`, `--no-device-info`.
+- LAVA export writes an export receipt (`arca-export-receipt.json`, `arca-export-records.txt`); `--journal-writer`
+  appends it to the package journal as `export.done`.
 - Synthetic UFDR generator: `--sim` (second extraction) and `--unassigned`.
