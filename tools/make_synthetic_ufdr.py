@@ -6,7 +6,7 @@ Usage: python make_synthetic_ufdr.py <out.ufdr> [--chats N] [--messages-per-chat
                                      [--filler-size BYTES] [--incomplete] [--sim] [--sd] [--case] [--no-device-info]
                                      [--unassigned] [--no-db] [--db-compression zstd] [--db-extras]
                                      [--xml-duplicate] [--all-call-statuses] [--xml-device-info] [--core-types]
-                                     [--conversations] [--seed N]
+                                     [--conversations] [--file-meta] [--chat-links] [--seed N]
 
 The same content is written twice, as in real UFDRs of reportVersion 8.5: into report.xml and into
 DbData/database.db (pg_dump custom format, written by tools/pgdump_writer.py, no PostgreSQL needed), with the same
@@ -29,6 +29,11 @@ Test cases (on request):
 --core-types: the model types that have a core type since ufdr-importer 0.3.0, incomplete ones included (core_types).
 --conversations: chats for the derived conversation label of the LAVA export: one-to-one and group without name,
   group with name, owner not stated (no IsPhoneOwner), no parties at all (CONVERSATIONS).
+--file-meta: an image with MediaAttributes (report.xml items of section File, one repeated) and a <RelatedNodes>
+  file inside it whose items and timestamps carry the same names.
+--chat-links: a chat linked by Chats.PaId, a chat Id with control characters, embedded messages (chat_links).
+As in the real file, a chat's Account and ChatType follow its Messages in report.xml, and every tagged file has the
+item CoreFileSystemFileSystemNodeFilePath (database: Nodes.FullPath).
 
 Phone numbers use the unassigned +999 prefix, addresses example.invalid.
 """
@@ -138,16 +143,20 @@ class Gen:
         return str(uuid.UUID(int=self.rnd.getrandbits(128), version=4))
 
     def model(self, table: str | None, mtype: str, fields: list, deleted: str = "Intact", children: str = "",
-              db_extra: dict | None = None, mid: str | None = None, model_table: bool = True) -> tuple[str, str]:
-        """(xml, id) of one model; with a table, also its database row. fields: [(name, type, value), ...]."""
+              db_extra: dict | None = None, mid: str | None = None, model_table: bool = True,
+              tail: list | None = None, db_types: dict | None = None) -> tuple[str, str]:
+        """(xml, id) of one model; with a table, also its database row. fields: [(name, type, value), ...]; tail:
+        fields written after the children (real report.xml: a Chat's Account and ChatType follow its Messages)."""
         self.source_index += 1
         mid = mid or self.uuid()
         attrs = (f'type="{mtype}" id="{mid}" deleted_state="{deleted}" decoding_confidence="High" '
                  f'isrelated="False" source_index="{self.source_index}"'
                  + (f' extractionId="{self.extraction}"' if self.extraction is not None else ""))
-        xml = f"<model {attrs}>" + "".join(field(*x) for x in fields) + children + "</model>"
+        xml = (f"<model {attrs}>" + "".join(field(*x) for x in fields) + children
+               + "".join(field(*x) for x in tail or ()) + "</model>")
+        fields = list(fields) + list(tail or ())
         if table:
-            row, types = {"Id": mid}, {}
+            row, types = {"Id": mid}, dict(db_types or {})
             for name, ftype, value in fields:
                 col = "ChatId" if (table == "Chats" and name == "Id") else name
                 if value is None or value == "":
@@ -238,12 +247,56 @@ def conversations(g: Gen, models: list, owner: str) -> None:
         parts = "".join(g.party("Chats_Participants", chat_id, ident, pname, None, own)
                         for ident, pname, own in parties)
         xml, _ = g.model("Chats", "Chat", [("Source", "String", "WhatsApp"), ("Id", "String", cid),
-                                           ("Name", "String", name), ("ChatType", "ChatType", ctype),
-                                           ("StartTime", "TimeStamp", start)], mid=chat_id,
+                                           ("Name", "String", name), ("StartTime", "TimeStamp", start)], mid=chat_id,
                          children='<multiModelField name="Participants" type="Party">' + parts + "</multiModelField>"
                                   + '<multiModelField name="Messages" type="InstantMessage">' + "".join(msgs)
-                                  + "</multiModelField>")
+                                  + "</multiModelField>", tail=[("ChatType", "ChatType", ctype)])
         models.append(("Chat", xml))
+
+
+def chat_links(g: Gen, models: list, owner: str) -> None:
+    """--chat-links, as found in a real UFDR 8.5: (1) a chat without Id field whose database row has ChatId NULL and a
+    PaId other than its Id; its messages name the PaId in InstantMessages.ChatId. (2) a chat whose Id holds control
+    characters: kept in database.db, written as "_" in report.xml. (3) a message with two embedded messages
+    (report.xml: EmbeddedInstantMessage; database.db: rows with IsEmbeddedOnly true and no link to the parent): one
+    whose ChatId names the chat, one whose ChatId names nothing."""
+    start = BASE_TIME + datetime.timedelta(days=60)
+    bool_t = {"IsEmbeddedOnly": "boolean"}
+
+    def message(mid, chat_key, body, minute, children="", embedded_only="f"):
+        frm = g.party("InstantMessages_From", mid, "+999 7000000", "Link Peer", "From", False)
+        xml, _ = g.model("InstantMessages", "InstantMessage",
+                         [("Source", "String", "WhatsApp"), ("Body", "String", body),
+                          ("TimeStamp", "TimeStamp", start + datetime.timedelta(minutes=minute))],
+                         mid=mid, db_extra={"ChatId": chat_key, "IsEmbeddedOnly": embedded_only}, db_types=bool_t,
+                         children='<modelField name="From" type="Party">' + frm + "</modelField>" + children)
+        return xml
+
+    def chat(chat_id, id_db, id_xml, msgs, pa_id):
+        xml, _ = g.model("Chats", "Chat", [("Source", "String", "WhatsApp")]
+                         + ([("Id", "String", id_xml)] if id_xml is not None else [])
+                         + [("StartTime", "TimeStamp", start)], mid=chat_id,
+                         children='<multiModelField name="Messages" type="InstantMessage">' + "".join(msgs)
+                                  + "</multiModelField>",
+                         tail=[("Account", "String", owner), ("ChatType", "ChatType", "OneOnOne")],
+                         db_extra={"ChatId": id_db, "PaId": pa_id})
+        models.append(("Chat", xml))
+
+    # (1) linked by PaId, no Id field
+    chat_id, pa_id = g.uuid(), g.uuid()
+    chat(chat_id, None, None, [message(g.uuid(), pa_id, f"linked by PaId {k}", k) for k in range(2)], pa_id)
+    # (2) control characters in the Id
+    chat_id = g.uuid()
+    chat(chat_id, "\x01\x02ctl@chat.example.invalid", "__ctl@chat.example.invalid",
+         [message(g.uuid(), chat_id, "control characters", 5)], chat_id)
+    # (3) embedded messages
+    chat_id, parent = g.uuid(), g.uuid()
+    e1 = message(g.uuid(), chat_id, "embedded, chat named", 10, embedded_only="t")
+    e2 = message(g.uuid(), g.uuid(), "embedded, chat not named", 11, embedded_only="t")
+    msgs = [message(parent, chat_id, "parent with embedded", 12,
+                    '<multiModelField name="EmbeddedInstantMessage" type="InstantMessage">' + e1 + e2
+                    + "</multiModelField>")]
+    chat(chat_id, "embedded@chat.example.invalid", "embedded@chat.example.invalid", msgs, chat_id)
 
 
 def core_types(a, g: Gen, models: list, tagged, owner: str) -> None:
@@ -384,6 +437,12 @@ def main(argv=None) -> int:
     ap.add_argument("--conversations", action="store_true",
                     help="also write chats without name, with and without owner, and without parties "
                          "(CONVERSATIONS)")
+    ap.add_argument("--file-meta", action="store_true",
+                    help="also write an image with media attributes (database: MediaAttributes) and a related file "
+                         "(report.xml: <RelatedNodes>) whose items carry the same names")
+    ap.add_argument("--chat-links", action="store_true",
+                    help="also write a chat linked by PaId without Id field, a chat Id with control characters and "
+                         "embedded messages (see chat_links)")
     ap.add_argument("--seed", type=int, default=1)
     a = ap.parse_args(argv)
     if a.out.exists():
@@ -409,29 +468,46 @@ def main(argv=None) -> int:
     payloads: list[tuple[str, bytes]] = []   # (local path in the ZIP, content)
     file_extraction = ["0"]                  # extractionId written on tagged files
 
+    def item_xml(items) -> str:
+        return "".join(f'<item name={quoteattr(k)}><![CDATA[{v}]]></item>' for k, v in items)
+
     def tagged(category: str, name: str, device_path: str, data: bytes, when: datetime.datetime,
-               extra: dict | None = None, content: bool = True, db_meta: dict | None = None) -> tuple[str, str]:
-        """A tagged file (report.xml) and its node (database.db); its UFED class is Tags / Nodes.Tag."""
+               extra: dict | None = None, content: bool = True, db_meta: dict | None = None,
+               media: list | None = None, related: str = "", xml_items: list | None = None) -> tuple[str, str]:
+        """A tagged file (report.xml) and its node (database.db); its UFED class is Tags / Nodes.Tag. As in the real
+        UFDR, report.xml has the item CoreFileSystemFileSystemNodeFilePath (section MetaData) for every file, the
+        database Nodes.FullPath. media: [(MediaAttributes column, column type, report.xml item, value)], report.xml
+        items of section File; an array value gives one item per element. related: <RelatedNodes> xml."""
         fid = g.uuid()
         local = f"files\\{category}\\{name}"
         if content:
             payloads.append((local.replace("\\", "/"), data))
         items = {"Local Path": local, "MD5": hashlib.md5(data).hexdigest(), "SHA256": hashlib.sha256(data).hexdigest(),
                  "Tags": category, **(extra or {})}
+        media_items = [(item, x) for _col, _typ, item, v in media or () for x in (v if isinstance(v, list) else [v])]
         files_xml.append(
             f'<file fs="Data" fsid="{fs_id}" path={quoteattr(device_path)} size="{len(data)}" id="{fid}" '
             f'extractionId="{file_extraction[0]}" deleted="Intact" embedded="false" isrelated="False">'
             f'<accessInfo><timestamp name="CreationTime">{when.isoformat(timespec="milliseconds")}</timestamp>'
             f'<timestamp name="ModifyTime">{when.isoformat(timespec="milliseconds")}</timestamp></accessInfo>'
-            '<metadata section="File">'
-            + "".join(f'<item name={quoteattr(k)}><![CDATA[{v}]]></item>' for k, v in items.items())
-            + "</metadata></file>")
+            '<metadata section="File">' + item_xml(list(items.items()) + media_items + list(xml_items or ()))
+            + "</metadata>"
+            '<metadata section="MetaData">' + item_xml([("CoreFileSystemFileSystemNodeFilePath", device_path)])
+            + "</metadata>" + related + "</file>")
         node(fid, name, device_path, data, category, when, local if content else None, {**(extra or {}),
                                                                                         **(db_meta or {})})
+        if media:
+            row, types = {"Id": fid}, {}
+            for col, typ, _item, v in media:
+                row[col] = ("{" + ",".join(f'"{x}"' for x in v) + "}") if isinstance(v, list) else \
+                    ({"True": "t", "False": "f"}[v] if typ == "boolean" else v)
+                types[col] = typ
+            db.add("MediaAttributes", row, types)
         return fid, local
 
     def node(nid, name, device_path, data, category, when, report_path, extra=None):
-        db.add("Nodes", {"Id": nid, "Type": "2", "Name": name, "AbsolutePath": device_path, "Size": str(len(data)),
+        db.add("Nodes", {"Id": nid, "Type": "2", "Name": name, "AbsolutePath": device_path, "FullPath": device_path,
+                         "Size": str(len(data)),
                          "Md5": hashlib.md5(data).hexdigest(), "Sha256": hashlib.sha256(data).hexdigest(),
                          "Tag": category, "Deleted": "1", "SourceExtraction": g.ext_uuid[file_extraction[0]],
                          "SourceIndex": "1", "FileSystemId": fs_id, "CreationTime": db_ts(when),
@@ -493,14 +569,17 @@ def main(argv=None) -> int:
         parts = (g.party("Chats_Participants", chat_id, peer, f"Synthetic Peer {c}", None, False)
                  + g.party("Chats_Participants", chat_id, owner, None, None, True))
         xml, _ = g.model("Chats", "Chat", [("Source", "String", app), ("Id", "String", f"{peer.replace(' ', '')}@chat.example.invalid"),
-                                           ("Name", "String", f"Synthetic Peer {c}"), ("ChatType", "ChatType", "OneOnOne"),
+                                           ("Name", "String", f"Synthetic Peer {c}"),
                                            ("StartTime", "TimeStamp", start)], mid=chat_id,
                          children='<multiModelField name="Participants" type="Party">' + parts + "</multiModelField>"
                                   + '<multiModelField name="Messages" type="InstantMessage">' + "".join(msgs)
-                                  + "</multiModelField>")
+                                  + "</multiModelField>",
+                         tail=[("Account", "String", owner), ("ChatType", "ChatType", "OneOnOne")])
         models.append(("Chat", xml))
     if a.conversations:
         conversations(g, models, owner)
+    if a.chat_links:
+        chat_links(g, models, owner)
     if duplicate_xml:
         models.append(("InstantMessage", duplicate_xml))
 
@@ -607,6 +686,33 @@ def main(argv=None) -> int:
         location(900, with_time=False, name=False)
     if a.core_types:
         core_types(a, g, models, tagged, owner)
+    if a.file_meta:   # media attributes, and a related file whose items carry the same names (real UFDR 8.5)
+        when = BASE_TIME + datetime.timedelta(days=50)
+        rel_id, rel_when = g.uuid(), when - datetime.timedelta(days=3)
+        rel_data = png(b"related original")
+        node(rel_id, "original.png", "/data/media/0/DCIM/.thumbnails/original.png", rel_data, "Image", rel_when, None,
+             {"Camera Model": "Related Cam"})   # in the database a node of its own, no content in the UFDR
+        related = (f'<RelatedNodes><file fs="Data" fsid="{fs_id}" path="/data/media/0/DCIM/.thumbnails/original.png" '
+                   f'size="{len(rel_data)}" id="{rel_id}" deleted="Intact" embedded="false" isrelated="True">'
+                   f'<accessInfo><timestamp name="ModifyTime">{rel_when.isoformat(timespec="milliseconds")}</timestamp>'
+                   '</accessInfo><metadata section="File">'
+                   + item_xml([("Local Path", "files\\Image\\original.png"), ("MD5", hashlib.md5(rel_data).hexdigest()),
+                               ("Tags", "Image"), ("Camera Model", "Related Cam")])
+                   + '</metadata><metadata section="MetaData">'
+                   + item_xml([("CoreFileSystemFileSystemNodeFilePath", "/data/media/0/DCIM/.thumbnails/original.png")])
+                   + "</metadata></file></RelatedNodes>")
+        fid, _ = tagged("Image", "PXL_SYNTH.png", "/data/media/0/DCIM/Camera/PXL_SYNTH.png", png(b"file meta"), when,
+                        media=[("IsResourceFile", "boolean", "IsResourceFile", "True"),
+                               ("CapturingDevice", "text", "MediaOrigin", "ThisDevice"),
+                               ("CaptureOriginReasoning", "text[]", "MediaOriginReasoning", ["Reason A", "Reason B"]),
+                               ("ServiceIdentifier", "text", "ServiceIdentifier", "com.example.camera")],
+                        related=related,
+                        xml_items=[("Is Resource File", "True"), ("Content Modified", "Yes"),
+                                   ("Content Modified", "Cropped")])
+        # database: a JSON boolean (report.xml writes True) and a name given twice, as in the real NodesMetaData
+        for name, value in (("Is Resource File", "true"), ("Content Modified", '"Yes"'),
+                            ("Content Modified", '"Cropped"')):
+            db.add("NodesMetaData", {"Id": g.uuid(), "NodeDtoId": fid, "Name": name, "Value": value})
     info_items =[("0", "DeviceInfoSelectedManufacturer", "Synthetic"), ("0", "IMEI", "000000000000000")]
     if a.sim:
         info_items.append(("1", "ICCID", "89000000000000000000"))

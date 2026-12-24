@@ -31,12 +31,13 @@ import sqlite3
 import sys
 import tempfile
 import time
+from contextlib import closing
 from pathlib import Path
 
 from arca_tools.writer import PackageWriter, sha256_file
 from arca_tools.importers.common import checked
 from arca_tools.importers.ufdr.dbreader import DbSource, DbUnreadable
-from arca_tools.importers.ufdr.mapping import PLUGIN, Mapper, from_db, media_kind, tstamp
+from arca_tools.importers.ufdr.mapping import PLUGIN, Mapper, from_db, media_kind, one, tstamp
 from arca_tools.importers.ufdr.reader import UfdrSource
 
 HOST = {"name": "ufdr-importer (standalone host)", "version": "0.1.0"}
@@ -80,7 +81,7 @@ class FileTable:
 
 
 def file_line(fd: dict) -> dict:
-    a, items = fd["attrs"], fd["items"]
+    a, items = fd["attrs"], {k: one(v) for k, v in fd["items"].items()}
     path = a.get("path")
     local = items.get("Local Path")
     times = []
@@ -94,7 +95,8 @@ def file_line(fd: dict) -> dict:
             "deleted": {"deleted": True, "intact": False}.get((a.get("deleted") or "").lower()),
             "locator": f"file={a.get('id')}"}   # neutral: <file id> of report.xml = Nodes.Id of database.db
     for k, v in (("x-ufed.fs", a.get("fs")), ("x-ufed.file_id", a.get("id")), ("x-ufed.local_path", local),
-                 ("x-ufed.deleted", a.get("deleted")), ("x-ufed.embedded", a.get("embedded"))):
+                 ("x-ufed.deleted", a.get("deleted")), ("x-ufed.embedded", a.get("embedded")),
+                 ("x-ufed.related_file_ids", [r["attrs"].get("id") for r in fd.get("related_files", ())] or None)):
         if v is not None:
             line[k] = v
     return line
@@ -187,7 +189,10 @@ def _import(src, read_from, source_notes, t0, ufdr, out, schemas, files, validat
             device["x-ufed.case." + key] = value
     stats = {"read_from": read_from, "hash_s": round(t_hash, 1), "files_tagged": 0, "files_without_content": 0,
              "deferred": 0, "duplicates_skipped": 0}
-    with tempfile.TemporaryDirectory(prefix="ufdr-", dir=temp_dir) as tmp, PackageWriter(
+    # report.xml: the messages of one chat are buffered in a file next to the output (evidence), not in the system
+    # temp folder; closing the generator deletes it, also after an error.
+    events = src.events(Path(out).resolve().parent) if isinstance(src, UfdrSource) else src.events()
+    with closing(events), tempfile.TemporaryDirectory(prefix="ufdr-", dir=temp_dir) as tmp, PackageWriter(
             out, schemas, title=title or f"UFDR import {ufdr.name}", plugin=PLUGIN,
             tool={"name": "Cellebrite UFDR", "version": src.project.get("reportVersion")}, host=HOST,
             inputs=[{"name": ufdr.name, "size": size, "sha256": ufdr_sha, "md5": None, "sha1": None}],
@@ -262,7 +267,7 @@ def _import(src, read_from, source_notes, t0, ufdr, out, schemas, files, validat
         media_stats: dict[str, int] = {}        # media records per media_kind
         media_no_content: dict[str, int] = {}   # tagged media files without content (no record possible)
         last = time.time()
-        for kind, item, ctx in src.events():
+        for kind, item, ctx in events:
             if kind == "file":
                 stats["files_tagged"] += 1
                 local = item["items"].get("Local Path")

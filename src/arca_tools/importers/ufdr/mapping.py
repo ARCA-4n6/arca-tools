@@ -13,8 +13,13 @@ message (InstantMessage, standalone or inside a Chat)
   same way; else unknown. Both are statements of the tool, not inferences of the importer.
 - parties: From -> from, To -> to; kind from the value (phone, email, else handle); display_name = Name;
   is_self = IsPhoneOwner (True/False, else null).
-- thread: id = Chat field Id if read before the messages, else the Chat model id; label = Chat Name;
-  is_group stays null (ChatType kept as x-ufed.chat_type).
+- thread: id = Chat field Id, else (no Id field; database.db: Chats.ChatId NULL) the Chat model id; label = Chat
+  Name; is_group stays null (ChatType kept as x-ufed.chat_type). The Id is kept as stored: database.db keeps
+  control characters that report.xml writes as "_", so such a thread id differs between the two sources.
+- embedded messages (report.xml: EmbeddedInstantMessage inside a message; database.db: IsEmbeddedOnly) are records
+  of their own with x-ufed.embedded_only = true; they are copies shown inside another message, not messages sent on
+  their own. x-ufed.embedded_in_model_id = the parent message only where report.xml nests it (database.db has no
+  link column). report.xml does not give them a chat, so no thread there.
 - service = Source in lowercase; status from Status (Read, Sent, Delivered, Failed, Pending, Draft; else
   unknown); deleted from the model attribute deleted_state (Deleted -> true, Intact -> false, else null);
   source_message_id = Identifier.
@@ -117,7 +122,11 @@ from arca_tools.importers.common import missing_file
 # 0.3.0: Email, VisitedPage, AppsUsageLog, ApplicationUsage, Notification, DeviceConnectivity, SearchedItem,
 #        DeviceEvent and FileDownload get their core type; the record id contains the type, so these records get new
 #        ids once (spec 6.2). Locators and all other record ids stay.
-PLUGIN = {"name": "ufdr-importer", "version": "0.3.0"}
+# 0.4.0: report.xml: file items of <RelatedNodes> no longer go into the file's own metadata, chat fields after the
+#        messages (ChatType, Account) reach the messages, embedded messages become records of their own
+#        (x-ufed.embedded_only). database.db: messages linked to a chat by its PaId, file path and media attributes
+#        as in report.xml. Locators and record ids stay; the output for the same input changes (spec 8.4).
+PLUGIN = {"name": "ufdr-importer", "version": "0.4.0"}
 TZ_RE = re.compile(r"(Z|[+-]\d{2}:\d{2})$")
 DUR_RE = re.compile(r"^(?:(\d+)\.)?(\d{1,2}):(\d{2}):(\d{2})(?:\.(\d+))?$")
 PHONE_RE = re.compile(r"^\+?[\d\s()./-]{5,}$")
@@ -173,6 +182,11 @@ def tstamp(role: str, text: str, assume_utc: bool = False) -> dict:
 
 def f(m: dict | None, name: str) -> str | None:
     return (m or {}).get("fields", {}).get(name)
+
+
+def one(v) -> str | None:
+    """A file metadata item where one value is expected: the first value if the name was given more than once."""
+    return v[0] if isinstance(v, list) else v
 
 
 def boolean(v: str | None) -> bool | None:
@@ -243,7 +257,7 @@ MEDIA_SKIP_ITEMS = {"Local Path", "MD5", "SHA256", "Tags", "Width", "Height", "E
 
 def media_kind(fd: dict) -> str | None:
     """ARCA media_kind from the UFED class in 'Tags' (several classes may be listed, comma-separated)."""
-    for tag in (fd["items"].get("Tags") or "").split(","):
+    for tag in (one(fd["items"].get("Tags")) or "").split(","):
         kind = MEDIA_TAGS.get(tag.strip().lower())
         if kind:
             return kind
@@ -399,6 +413,12 @@ class Mapper:
             attrs["x-ufed.chat_model_id"] = chat["attrs"].get("id")
             if chat["fields"].get("ChatType"):
                 attrs["x-ufed.chat_type"] = chat["fields"]["ChatType"]
+        # A copy of a message shown inside another one (report.xml: EmbeddedInstantMessage of the parent; database.db:
+        # IsEmbeddedOnly). Not a message sent on its own; the parent only where the source nests it.
+        if m.get("embedded_in") or boolean(f(m, "IsEmbeddedOnly")):
+            attrs["x-ufed.embedded_only"] = True
+        if m.get("embedded_in"):
+            attrs["x-ufed.embedded_in_model_id"] = m["embedded_in"]
         raw = m if chat is None else {"model": m, "chat": {"attrs": chat["attrs"], "fields": dict(chat["fields"])}}
         rec = {"type": "message", "locator": locator(m),
                "times": timed_fields(m, {"TimeStamp": "message", "DateRead": "read", "DateDelivered": "delivered",
@@ -583,7 +603,9 @@ class Mapper:
         kind = media_kind(fd)
         if kind is None:
             return None
-        a, items = fd["attrs"], fd["items"]
+        a = fd["attrs"]
+        all_items = fd["items"]
+        items = {k: one(v) for k, v in all_items.items()}   # single-valued use; x-ufed.meta.* keeps every value
         times = [tstamp_text(role, items[name]) for name, role in MEDIA_TIMES.items() if items.get(name)]
         attrs = {"media_kind": kind, "mime": None,
                  "width": as_int(items.get("Width") or items.get("ExifEnumPixelXDimension")),
@@ -601,7 +623,7 @@ class Mapper:
                      ("x-ufed.decoded_application", a.get("decodedApplication"))):
             if v is not None:
                 attrs[k] = v
-        for name, value in items.items():   # the rest of the file entry's metadata, as stored
+        for name, value in all_items.items():   # the rest of the file entry's metadata, as stored
             if value is None or name in MEDIA_SKIP_ITEMS or name in MEDIA_TIMES:
                 continue
             attrs.setdefault("x-ufed.meta." + re.sub(r"[^a-z0-9_.-]", "_", name.lower()), value)
@@ -621,16 +643,30 @@ class Mapper:
         for r in related:
             yield from self.records("model", r, None)
 
+    def messages(self, m: dict, chat: dict | None):
+        """The message record of m, then one record per embedded message (EmbeddedInstantMessage, report.xml). The
+        parent keeps only their ids (embedded_message_ids), as database.db has them as rows of their own. An embedded
+        message gets no thread: report.xml does not say which chat it belongs to."""
+        embedded = (m.get("multi_models") or {}).get("EmbeddedInstantMessage") or []
+        if embedded:
+            mm = {k: v for k, v in m["multi_models"].items() if k != "EmbeddedInstantMessage"}
+            m = {**m, "multi_models": mm, "embedded_message_ids": [e["attrs"].get("id") for e in embedded]}
+            if not mm:
+                del m["multi_models"]
+        yield self.message(m, chat)
+        for e in embedded:
+            yield from self.messages({**e, "embedded_in": m["attrs"].get("id")}, None)
+
     def _records(self, kind: str, m: dict, ctx: dict | None):
         if kind == "message":
-            yield self.message(m, ctx)
+            yield from self.messages(m, ctx)
         elif m["type"] == "InstantMessage":
-            yield self.message(m, None)
+            yield from self.messages(m, None)
         elif m["type"] == "Chat":
             msgs = m.get("multi_models", {}).pop("Messages", [])   # messages the reader did not stream
             ctx = {"attrs": m["attrs"], "fields": m["fields"]}
             for msg in msgs:
-                yield self.message(msg, ctx)
+                yield from self.messages(msg, ctx)
             yield self.other(m)   # the chat itself (participants, start time), without its messages
         elif m["type"] == "Call":
             yield self.call(m)

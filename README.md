@@ -94,6 +94,29 @@ Differences between the two routes, checked on a real UFDR (2026-12-24):
   trailing zeros); the moment is the same as in `report.xml`.
 - Models in `<RelatedModels>` (report.xml) become records of their own on both routes; the database has no link to
   the parent, so only the XML route keeps their ids in the parent's `raw`.
+- **Thread ids with control characters:** the database keeps a chat id (`Chats.ChatId`) as stored, control
+  characters included; `report.xml` replaces each control character with `_` (XML 1.0 cannot carry them). The
+  importer keeps the value of the source it reads, so such a thread has a different `thread.id` on the two routes
+  (real UFDR: 1 of 271 chats, 7 characters).
+- Chats without an `Id` field (database: `Chats.ChatId` NULL) get the chat's model id as thread id on both routes.
+  Their messages name the chat's `PaId` in `InstantMessages.ChatId` instead of its `Id`; the database reader links
+  them by `PaId` (real UFDR: 2 chats, 86 messages). A `ChatId` that matches neither stays without a thread and is
+  counted in the log.
+- Embedded messages (a copy of a message shown inside another one: `EmbeddedInstantMessage` in `report.xml`,
+  `IsEmbeddedOnly` in the database) are records of their own on both routes with the same ids, marked
+  `x-ufed.embedded_only` = true: they are not messages sent on their own. Only `report.xml` nests them in their
+  parent (`x-ufed.embedded_in_model_id`); the database has no column naming the parent, so no parent is guessed
+  there. `report.xml` does not name their chat (no thread); the database does for some (thread there).
+- File metadata: `report.xml` writes the device path as item `CoreFileSystemFileSystemNodeFilePath` and the media
+  attributes `IsResourceFile`, `MediaOrigin`, `MediaOriginReasoning` and `ServiceIdentifier` as items; the database
+  reader takes them from `Nodes.FullPath` and `MediaAttributes` under the same names. A `<file>` in `report.xml` can
+  hold `<RelatedNodes>` with other files (e.g. the original of a thumbnail) whose items carry the same names; they
+  are kept apart in `raw` (`related_files`, ids in `x-ufed.related_file_ids` of `files.jsonl`) and never mixed into
+  the file's own metadata. An item given more than once keeps every value (also a `NodesMetaData` name with
+  several rows); JSON booleans of `NodesMetaData` are written `True`/`False` as in `report.xml`.
+- In `report.xml` a chat's `Account` and `ChatType` follow its messages. The XML reader buffers the messages of the
+  chat being read in a temporary file next to the output package (it contains evidence; never in the system temp
+  folder) and deletes it at the end, also after an error.
 
 Code tables of the database (numbers → the words of `report.xml`), proved by joining both sources on the id of one
 real UFDR (reportVersion 8.5), except `Passwords.Type` (from sauce.py):
@@ -150,7 +173,8 @@ extractions and several device schemas in one database are untested on real data
 
 Assumptions in the synthetic generator: the wrapper elements `<accessInfo>`, `<metadata section="File">` and
 `<sourceExtractions>`, value enumerations such as `Direction`, and stored versus deflated ZIP entries. The
-importer does not depend on the wrapper elements; it finds `<timestamp>` and `<item>` anywhere below a `<file>`.
+importer does not depend on the wrapper elements; it finds `<timestamp>` and `<item>` anywhere below a `<file>`,
+except inside `<RelatedNodes>`, which belong to other files.
 
 ## LAVA import
 
@@ -220,6 +244,11 @@ The UFDR rules and their reasons are in the docstring of `src/arca_tools/importe
 - **Record ids:** the locator does not change, but the record id contains the type (arca-spec 6.2). Records of
   these nine model types that were `other` before plugin version 0.3.0 therefore got a new record id once; all other
   record ids, including those of models of these types that stay `other`, are unchanged.
+- Plugin version 0.4.0 follows a comparison of both sources of a real UFDR (see "UFDR: two sources"): chat fields
+  after the messages reach the messages (`x-ufed.chat_type` on the XML route), embedded messages become records of
+  their own, related files no longer leak into a file's metadata, and the database route links messages by
+  `Chats.PaId` and reads file path and media attributes. Locators and record ids do not change; the records of the
+  same input do.
 - Every model is kept complete in `raw`. Values as stored are kept as `x-ufed.*`.
 - Tagged files are stored byte-identical under their SHA-256, with original path, file system times, deleted
   flag and MD5 as reported.

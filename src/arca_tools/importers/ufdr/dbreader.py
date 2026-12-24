@@ -24,8 +24,12 @@ How the models are assembled (P):
   InstantMessage.Attachments, Locations.JourneyDtoId -> Journey.WayPoints, ...): CHILD_FIELDS.
 - References: PositionId -> Coordinates (Position), AddressId -> StreetAddressess (Address), Journeys.FromPointId /
   ToPointId -> Locations (FromPoint, ToPoint). AdditionalInfo.ModelId -> any model (AdditionalInfo, KeyValueModel).
-- Messages of a chat: InstantMessages.ChatId -> Chats.Id. A message whose chat row does not exist is yielded on its
-  own and counted. report.xml <RelatedModels> have no link in the database; their rows are models of their own (the
+- Messages of a chat: InstantMessages.ChatId -> Chats.Id, else -> Chats.PaId (see DbSource._chat_keys). A message
+  whose chat row does not exist is yielded on its own, without thread, and counted. Attachments.ChatId is not used
+  (attachments hang on their message by InstantMessageDtoId). A chat with Chats.ChatId NULL has no Id field; the
+  mapping then takes the chat's model id as thread id, as for report.xml.
+- Embedded messages (IsEmbeddedOnly true; report.xml nests them in their parent message as EmbeddedInstantMessage)
+  have no column that names the parent; they are yielded like other messages (in their chat if ChatId names one). report.xml <RelatedModels> have no link in the database; their rows are models of their own (the
   XML route yields them as records of their own too).
 - Array columns (text[], ...) are report.xml <multiField>s: one value per element, an empty array gives no field
   (P: Email Labels, FileDownload DownloadURLChains, SearchedItem SearchResults equal by id). A code the reader does
@@ -86,6 +90,14 @@ CODES: dict[tuple[str, str], dict[str, str]] = {
     ("FileDownloads", "DownloadState"): {"2": "Canceled"},
 }
 NODE_DELETED = {"0": "Unknown", "1": "Intact"}   # Nodes.Deleted -> <file deleted=> (P: 42441 Intact, 280 Unknown)
+# File items that report.xml writes and NodesMetaData does not hold (P, joined by node id, every value equal):
+# Nodes.FullPath = item CoreFileSystemFileSystemNodeFilePath (section MetaData, 42525 of 42525); MediaAttributes
+# (Id = node id) = items of section File: IsResourceFile 1100, MediaOrigin 1745, MediaOriginReasoning 1861 (an array:
+# report.xml writes one item per element), ServiceIdentifier 191. The other MediaAttributes columns have no report.xml
+# item of their own (P) and are not read.
+NODE_PATH_ITEM = "CoreFileSystemFileSystemNodeFilePath"
+MEDIA_ITEMS = {"IsResourceFile": "IsResourceFile", "CapturingDevice": "MediaOrigin",
+               "CaptureOriginReasoning": "MediaOriginReasoning", "ServiceIdentifier": "ServiceIdentifier"}
 
 # Columns that are not report.xml fields: attributes, links and bookkeeping of the database.
 ATTR_COLUMNS = {"Id", "Deleted", "DecodingConfidence", "SourceIndex", "SourceExtraction", "DedupHash"}
@@ -128,7 +140,7 @@ KV_TABLES = {"AdditionalInfo": "AdditionalInfo", "DeviceIdentifiers": "DeviceIde
 # Model tables that report.xml does not have (P: no such model type in report.xml); not read, counted.
 DB_ONLY_TABLES = {"DetectedObjects", "DetectedObjectOccurrences"}
 # Tables not read: only in the database or bookkeeping (counted in the log).
-FILE_TABLES = {"Nodes", "NodesMetaData", "ReportPaths", "FileSystems"}
+FILE_TABLES = {"Nodes", "NodesMetaData", "ReportPaths", "FileSystems", "MediaAttributes"}
 EXAMINER_TABLES = {"CaseTags", "Taggables", "SessionTaggablesHistory", "Translations", "TranslationsData",
                    "SpeechToText", "EntityBookmarks", "HexBookmarks", "Notes_LastModifier"}
 EXTRACTION_TABLES = {"ExtractionInfos"}
@@ -466,6 +478,30 @@ class DbSource:
         m["db"] = {"table": table, "columns": db_cols}
         return m
 
+    def _media_items(self, node_id: str) -> dict:
+        """report.xml file items (section File) from the MediaAttributes row of a node (MEDIA_ITEMS). An array with
+        several elements gives a list, as report.xml gives the item once per value."""
+        if "MediaAttributes" not in self.columns:
+            return {}
+        row = self._select("MediaAttributes", 'WHERE "Id" = ?', (node_id,)).fetchone()
+        out = {}
+        for col, name in MEDIA_ITEMS.items() if row is not None else ():
+            v = row[col] if col in row.keys() else None
+            if v is None or v == "":
+                continue
+            typ = self.types["MediaAttributes"].get(col, "")
+            if typ == "boolean":
+                v = {"t": "True", "f": "False"}.get(v, v)
+            elif typ.endswith("[]"):
+                values = pg_array(v)
+                if values is not None:
+                    values = [x for x in values if x not in (None, "")]
+                    if not values:
+                        continue
+                    v = values[0] if len(values) == 1 else values
+            out[name] = v
+        return out
+
     # ------------------------------------------------------------ events
     def files(self) -> Iterator[dict]:
         fs = {r["Id"]: r["Name"] for r in self._select("FileSystems")}
@@ -477,6 +513,9 @@ class DbSource:
         cur = self.db.execute(sql) if {"Nodes", "ReportPaths"} <= set(self.columns) else []
         for n in cur:
             items = {"Local Path": n["_path"], "MD5": n["Md5"], "SHA256": n["Sha256"], "Tags": n["Tag"]}
+            if "FullPath" in n.keys() and n["FullPath"]:
+                items[NODE_PATH_ITEM] = n["FullPath"]
+            meta_names: set[str] = set()   # names read from NodesMetaData (Nodes columns win over them)
             for r in self._select("NodesMetaData", 'WHERE "NodeDtoId" = ? ORDER BY rowid', (n["Id"],)):
                 v = r["Value"]
                 if isinstance(v, str) and v.startswith('"'):
@@ -484,7 +523,17 @@ class DbSource:
                         v = json.loads(v, strict=False)   # values may hold control characters, e.g. NUL
                     except ValueError:
                         pass
-                items.setdefault(r["Name"], v)
+                elif v in ("true", "false"):   # JSON boolean; report.xml writes True/False (P: Is Resource File)
+                    v = v.capitalize()
+                name = r["Name"]
+                if name not in items:
+                    items[name] = v
+                elif name in meta_names and v is not None:   # a name given more than once: every value kept
+                    old = items[name]
+                    items[name] = (old if isinstance(old, list) else ([] if old is None else [old])) + [v]
+                meta_names.add(name)
+            for name, v in self._media_items(n["Id"]).items():
+                items.setdefault(name, v)
             attrs = {"id": n["Id"], "path": n["AbsolutePath"], "size": n["Size"], "name": n["Name"],
                      "deleted": NODE_DELETED.get(n["Deleted"], n["Deleted"]),
                      "embedded": "true" if n["Type"] == "10" else "false",
@@ -504,22 +553,47 @@ class DbSource:
                    "times": times, "items": {k: v for k, v in items.items() if v is not None},
                    "db": {"table": "Nodes", "columns": db_only}}
 
+    def _chat_keys(self) -> tuple[dict[str, list[str]], set[str]]:
+        """({chat Id: [values of InstantMessages.ChatId that mean this chat]}, all such values).
+
+        InstantMessages.ChatId names Chats.Id; for chats whose Id differs from their PaId it can name the PaId instead
+        (P: 2 of 271 chats, both with Chats.ChatId NULL, 86 messages; report.xml has these messages inside the chat).
+        A ChatId is matched against PaId only if it is no Chats.Id and exactly one chat has that PaId."""
+        if "Chats" not in self.columns:
+            return {}, set()
+        ids = {r[0] for r in self.db.execute('SELECT "Id" FROM "Chats"')}
+        keys_of = {i: [i] for i in ids}
+        if "PaId" in self.columns["Chats"]:
+            by_pa: dict[str, list[str]] = {}
+            for cid, pa in self.db.execute('SELECT "Id", "PaId" FROM "Chats" WHERE "PaId" IS NOT NULL'):
+                if pa != cid and pa not in ids:
+                    by_pa.setdefault(pa, []).append(cid)
+            for pa, cids in by_pa.items():
+                if len(cids) == 1:
+                    keys_of[cids[0]].append(pa)
+                else:
+                    self.counts["chat PaId shared by several chats (not used)"] += 1
+        return keys_of, {k for keys in keys_of.values() for k in keys}
+
     def events(self) -> Iterator[tuple[str, dict, dict | None]]:
         """Same events as UfdrSource.events(): files first, then models; messages of a chat as "message" with the
         chat as context, then the chat itself."""
         for fd in self.files():
             yield "file", fd, None
         self.tagged_files_done = True
-        chats = set()
+        keys_of, chats = self._chat_keys()
         if "Chats" in self.columns:
             for row in self._select("Chats", "ORDER BY rowid"):
-                chats.add(row["Id"])
                 chat = self.model("Chats", row)
                 ctx = {"attrs": chat["attrs"], "fields": chat["fields"],
                        "participants": chat.get("multi_models", {}).get("Participants", [])}
                 n = 0
-                for mrow in self._select("InstantMessages", 'WHERE "ChatId" = ? ORDER BY rowid', (row["Id"],)):
+                keys = keys_of.get(row["Id"], [row["Id"]])
+                for mrow in self._select("InstantMessages", f'WHERE "ChatId" IN ({",".join("?" * len(keys))}) '
+                                                            'ORDER BY rowid', keys):
                     n += 1
+                    if mrow["ChatId"] != row["Id"]:
+                        self.counts["messages linked by Chats.PaId"] += 1
                     yield "message", self.model("InstantMessages", mrow), ctx
                 chat["streamed_messages"] = n
                 self.counts["Chats"] += 1
@@ -558,8 +632,15 @@ class DbSource:
             out.append(("info", f"only in database.db, not mapped: {key} ({n} values, kept in raw)"))
         for name, n in sorted(self.not_read.items()):
             out.append(("info", f"only in database.db, not read: table {name} ({n} rows)"))
+        if self.counts.get("messages linked by Chats.PaId"):
+            out.append(("info", f"{self.counts['messages linked by Chats.PaId']} message(s) linked to their chat by "
+                                "Chats.PaId (InstantMessages.ChatId is no Chats.Id)"))
+        if self.counts.get("chat PaId shared by several chats (not used)"):
+            out.append(("warning", f"{self.counts['chat PaId shared by several chats (not used)']} PaId value(s) "
+                                   "shared by several chats: not used to link messages"))
         if self.counts.get("messages without chat row"):
-            out.append(("info", f"{self.counts['messages without chat row']} message(s) without an existing chat row"))
+            out.append(("info", f"{self.counts['messages without chat row']} message(s) without an existing chat row "
+                                "(InstantMessages.ChatId matches no Chats.Id or Chats.PaId): no thread"))
         return out
 
     # ------------------------------------------------------------ file content (same as UfdrSource)

@@ -6,7 +6,8 @@ github.com/sepinf-inc/IPED UfedXmlReader.java):
 - report.xml at the ZIP root, namespace http://pa.cellebrite.com/report/2.0, root <project> with
   reportVersion and id.
 - <taggedFiles><file fs path size id deleted ...>: <timestamp name=...> children, <item name="Local Path">
-  (path of the content inside the ZIP, backslashes), <item name="MD5">.
+  (path of the content inside the ZIP, backslashes), <item name="MD5">. <RelatedNodes> inside a <file> holds other
+  files with their own items and timestamps (real report.xml 8.5); they are kept apart (to_file, "related_files").
 - Decoded models at project/decodedData/modelType/model; children <field>, <multiField>, <modelField>,
   <multiModelField>, <jumptargets>; attachments refer to tagged files by the attribute file_id and carry
   the field attachment_extracted_path.
@@ -88,14 +89,36 @@ def to_model(el) -> dict:
 
 
 def to_file(el) -> dict:
-    """One <file> of taggedFiles: attributes, timestamps and metadata items, all as found."""
+    """One <file> of taggedFiles: attributes, timestamps and metadata items of this file only, as found.
+
+    A <file> can hold <RelatedNodes> with complete <file> entries of other files (real report.xml 8.5: 4322 of 42721
+    files, e.g. the original of a thumbnail), whose items and timestamps carry the same names. They are never read
+    into this file's items or times: each becomes a file dict of its own under "related_files" (raw only; they are
+    not tagged files of the report and get no files.jsonl line). An item name given more than once in the file's own
+    metadata (real: MediaOriginReasoning) keeps every value, in document order, as a list."""
     f = {"attrs": dict(el.attrib), "times": {}, "items": {}}
-    for x in el.iter():
-        tag = local(x.tag)
-        if tag == "timestamp" and x.get("name"):
-            f["times"][x.get("name")] = _text(x)
-        elif tag == "item" and x.get("name"):
-            f["items"][x.get("name")] = _text(x)
+    related: list[dict] = []
+
+    def walk(node):
+        for x in node:
+            tag = local(x.tag)
+            if tag == "RelatedNodes":
+                related.extend(to_file(r) for r in x if local(r.tag) == "file")
+                continue
+            if tag == "timestamp" and x.get("name"):
+                f["times"][x.get("name")] = _text(x)
+            elif tag == "item" and x.get("name"):
+                name, value = x.get("name"), _text(x)
+                if name not in f["items"]:
+                    f["items"][name] = value
+                elif value is not None:   # repeated name: all values kept
+                    old = f["items"][name]
+                    f["items"][name] = (old if isinstance(old, list) else ([] if old is None else [old])) + [value]
+            walk(x)
+
+    walk(el)
+    if related:
+        f["related_files"] = related
     return f
 
 
@@ -159,15 +182,32 @@ class UfdrSource:
     def member_size(self, local_path: str) -> int:
         return self.zip.getinfo(local_path.replace("\\", "/")).file_size
 
-    def events(self) -> Iterator[tuple[str, dict, dict | None]]:
+    def events(self, work_dir: Path | str | None = None) -> Iterator[tuple[str, dict, dict | None]]:
         """Yield (kind, item, context) in document order with flat memory.
 
         kind "file": a tagged file. kind "model": a top-level model. kind "message": an InstantMessage inside
         a Chat's Messages, yielded on its own so that chats with millions of messages need no memory; context
-        is the chat as far as it has been read (attrs, fields, participants). The Chat itself follows as a
-        "model" without its messages once it ends."""
+        is the complete chat (attrs, fields, participants). The Chat itself follows as a "model" without its
+        messages.
+
+        Fields of a chat can follow its Messages (real report.xml 8.5: Account and ChatType come after Messages in
+        all 271 chats). So the messages of the chat being read are buffered, one JSON line each, in a temporary file
+        in work_dir and yielded once the chat has ended. The buffer holds evidence: work_dir is required (the
+        importer passes the folder of the output), and the file is deleted when the generator ends, also after an
+        error or when it is closed early."""
+        if work_dir is None:
+            raise ValueError("work_dir is required: the chat message buffer holds evidence")
+        buf = tempfile.NamedTemporaryFile("w+", encoding="utf-8", dir=work_dir, prefix=".ufdr-chat-",
+                                          suffix=".jsonl", delete=False)
+        try:
+            yield from self._events(buf)
+        finally:
+            buf.close()
+            Path(buf.name).unlink(missing_ok=True)
+
+    def _events(self, buf) -> Iterator[tuple[str, dict, dict | None]]:
         elems: list = []
-        chat: dict | None = None
+        in_chat, buffered = False, 0
         with self.zip.open("report.xml") as raw:
             for event, el in iterparse(raw, events=("start", "end")):
                 tag = local(el.tag)
@@ -176,7 +216,9 @@ class UfdrSource:
                     if len(elems) == 1 and tag == "project":
                         self.project = dict(el.attrib)
                     elif len(elems) == 4 and tag == "model" and el.get("type") == "Chat":
-                        chat = {"attrs": dict(el.attrib), "fields": {}, "participants": []}
+                        in_chat, buffered = True, 0
+                        buf.seek(0)
+                        buf.truncate()
                     continue
                 elems.pop()
                 depth = len(elems)
@@ -189,21 +231,24 @@ class UfdrSource:
                     self.tagged_files_done = True
                     el.clear()
                 elif tag == "model" and depth == 3 and ptag == "modelType":
-                    m = to_model(el)
-                    if chat is not None and m["type"] == "Chat":
-                        m["streamed_messages"] = chat.get("streamed", 0)   # yielded before as "message"
-                        chat = None
+                    m = to_model(el)   # a chat's messages were removed while buffered
+                    if in_chat and m["type"] == "Chat":
+                        in_chat = False
+                        ctx = {"attrs": m["attrs"], "fields": m["fields"],
+                               "participants": m.get("multi_models", {}).get("Participants", [])}
+                        buf.flush()
+                        buf.seek(0)
+                        for line in buf:
+                            yield "message", json.loads(line), ctx
+                        buf.seek(0)
+                        buf.truncate()
+                        m["streamed_messages"] = buffered   # yielded before as "message"
                     yield "model", m, None
                     parent.remove(el)
-                elif chat is not None and depth == 4 and tag == "field":
-                    value = next((v for v in el if local(v.tag) == "value"), None)
-                    chat["fields"][el.get("name")] = _text(value) if value is not None else None
-                elif chat is not None and depth == 4 and tag == "multiModelField" and el.get("name") == "Participants":
-                    chat["participants"] = [to_model(x) for x in el if local(x.tag) == "model"]
-                elif (chat is not None and depth == 5 and tag == "model" and ptag == "multiModelField"
+                elif (in_chat and depth == 5 and tag == "model" and ptag == "multiModelField"
                       and parent.get("name") == "Messages"):
-                    chat["streamed"] = chat.get("streamed", 0) + 1
-                    yield "message", to_model(el), chat
+                    buffered += 1
+                    buf.write(json.dumps(to_model(el), ensure_ascii=False) + "\n")
                     parent.remove(el)
                 elif tag in ("metadata", "caseInformation") and depth == 1:
                     el.clear()   # read by _read_header
