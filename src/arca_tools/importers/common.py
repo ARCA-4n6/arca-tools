@@ -5,8 +5,9 @@ Incomplete records keep their type (arca-spec section 5.2): a message without te
 contact without a name and a location without a time stay message, call, contact and location; the validator
 reports them as record.incomplete. Files that the source names but does not deliver go into missing_files[].
 
-Only where a record type's schema itself requires a part (web_visit, app_usage, event and log_entry need a time; an
-app_usage summary needs a duration or launch count) does an item without that part not fit the type. Such an item
+Only where a record type's schema itself requires a part (web_visit, app_usage, event and log_entry need a time;
+web_visit needs a URL, app_usage an app; an app_usage summary needs a duration or launch count) does an item without
+that part not fit the type. Such an item
 is kept as `other` with x-arca-tools.intended_type and x-arca-tools.not_mapped_because.
 """
 from __future__ import annotations
@@ -20,6 +21,10 @@ def type_problem(rec: dict) -> str | None:
     t, a = rec["type"], rec.get("attrs") or {}
     if t in TIME_REQUIRED and not rec.get("times"):
         return f"{t} without time"
+    if t == "web_visit" and not a.get("url"):
+        return "web_visit without URL"
+    if t == "app_usage" and not a.get("app"):
+        return "app_usage without app"
     if t == "app_usage" and a.get("activity") == "summary" and a.get("duration_s") is None \
             and a.get("launch_count") is None:
         return "usage summary without duration and without launch count"

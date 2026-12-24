@@ -31,7 +31,8 @@ def same_view(r):
 def both(arca_spec, tmp_path_factory):
     d = tmp_path_factory.mktemp("both")
     u = d / "s.ufdr"
-    make_ufdr(u, "--chats", "2", "--messages-per-chat", "4", "--attachment-every", "3", "--sim", "--incomplete")
+    make_ufdr(u, "--chats", "2", "--messages-per-chat", "4", "--attachment-every", "3", "--sim", "--incomplete",
+              "--core-types")
     out = {}
     for s in ("xml", "db"):
         out[s] = (d / f"{s}.arca", imp(arca_spec, u, d / f"{s}.arca", s))
@@ -171,3 +172,13 @@ def test_temp_files_removed(arca_spec, tmp_path):
     with pytest.raises(FileExistsError):   # also after an error
         imp(arca_spec, u, tmp_path / "t.arca", "db", temp_dir=temp)
     assert list(temp.iterdir()) == []
+
+
+def test_pg_array():
+    """PostgreSQL array literals of database.db -> report.xml multiField values."""
+    from arca_tools.importers.ufdr.dbreader import pg_array
+    assert pg_array("{}") == []
+    assert pg_array("{a,b}") == ["a", "b"]
+    assert pg_array('{"a,b","say \\"hi\\"",NULL,"NULL"}') == ["a,b", 'say "hi"', None, "NULL"]
+    assert pg_array('{"back\\\\slash"}') == ["back\\slash"]
+    assert pg_array("{{1,2},{3,4}}") is None and pg_array("plain") is None and pg_array('{"open}') is None

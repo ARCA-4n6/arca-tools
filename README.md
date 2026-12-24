@@ -113,6 +113,17 @@ real UFDR (reportVersion 8.5), except `Passwords.Type` (from sauce.py):
 | party `Role` (`*_Parties`, `*_From`, ...) | 0 General, 1 To, 2 From |
 | `Passwords.Type` | 0 Default, 1 Key, 2 Secret, 3 Token |
 | `ExtractionInfos.Type` | 3 FileSystem |
+| `Emails.Status` / `Priority` | 0 Default, 3 Read, 4 Unread / 0 Normal |
+| `AppsUsageLogs.Action` | 0 Launch, 1 Close, 2 BringToFocus, 3 SendToBackground |
+| `Notifications.Status` / `Type` | 0 Default, 3 Read / 0 General |
+| `DeviceConnectivities.ConnectivityMethod` / `ConnectivityNature` / `DeviceType` | 1 Bluetooth, 4 WiFi / 3 Paired, 4 Detected / 0 Unknown, 12 LocationTracker |
+| `SearchedItems.Origin` | 0 Default, 1 Unknown |
+| `DeviceEvents.EventType` | 4 DeviceLockStatus, 8 PowerEvent |
+| `FileDownloads.DownloadState` | 2 Canceled |
+
+Only the codes seen are listed. The same enum of `report.xml` (e.g. `MessageStatus` on messages, e-mails and
+notifications) is not assumed to use the same numbers in another table. Array columns (`text[]`) are the
+`<multiField>`s of `report.xml`.
 
 An unknown code is never guessed: the field stays empty (so a core field is null), the number stays in `raw` and
 the log lists the code with its count. Records are assigned to their extraction by `SourceExtraction` →
@@ -180,7 +191,8 @@ Shared by both importers (`src/arca_tools/importers/common.py`), following arca-
 - Incomplete items keep their type: a message without text, a call without time or number, a contact without name
   and a location without time stay `message`, `call`, `contact` and `location`; `arca-validate` reports them as
   `record.incomplete`. Only where a type's schema requires the missing part (`web_visit`, `app_usage`, `event` and
-  `log_entry` need a time; an `app_usage` summary needs a duration or launch count) is the item kept as `other`, with
+  `log_entry` need a time; `web_visit` needs a URL, `app_usage` an app; an `app_usage` summary needs a duration or
+  launch count) is the item kept as `other`, with
   `x-arca-tools.intended_type` and `x-arca-tools.not_mapped_because`. A location without coordinates is `other`.
 - Files that the source names but does not deliver go into `missing_files[]` with role, reason (`not_in_source`,
   `remote_only`, `unknown`) and what the source states (name, path, URL, MIME type, size). Nothing is invented and
@@ -198,6 +210,16 @@ The UFDR rules and their reasons are in the docstring of `src/arca_tools/importe
   stays in `x-ufed.call_status`).
 - Contact entries of type PhoneNumber, EmailAddress, UserID and WebAddress become parties.
 - Chats become one `other` record each (participants, times); their messages become `message` records.
+- Since plugin version 0.3.0 nine more model types get a core type: `Email` → `message` (service `email`, subject,
+  from/to/cc/bcc, attachments), `VisitedPage` → `web_visit` (scope `url`, `LastVisited` → `last_visited`),
+  `AppsUsageLog` and `ApplicationUsage` → `app_usage` (state changes from `Action`; usage summaries with active time
+  and launch count), and `Notification`, `DeviceConnectivity`, `SearchedItem`, `DeviceEvent`, `FileDownload` →
+  `event` (categories `notification`, `connectivity`, `search`, `device_state`/`power`, `download`). A model without
+  the time, URL or app its type requires stays `other`, counted per model type in the log. Every other model type
+  (e.g. `RecognizedDevice`, `Cookie`, `Password`, `InstalledApplication`, `UserAccount`, `Journey`) stays `other`.
+- **Record ids:** the locator does not change, but the record id contains the type (arca-spec 6.2). Records of
+  these nine model types that were `other` before plugin version 0.3.0 therefore got a new record id once; all other
+  record ids, including those of models of these types that stay `other`, are unchanged.
 - Every model is kept complete in `raw`. Values as stored are kept as `x-ufed.*`.
 - Tagged files are stored byte-identical under their SHA-256, with original path, file system times, deleted
   flag and MD5 as reported.
@@ -215,8 +237,9 @@ translations and transcripts); see "UFDR: two sources".
 
 LAVA structure is taken from ALEAPP `scripts/lavafuncs.py` / `ilapfuncs.py` (commit 760b7a2). There is one
 artifact per record type (message, call, contact, location, web_visit, app_usage), messages split by service (or
-by source artifact without a service), with a conversation view; `other` and the remaining types get one artifact
-per source artifact. Every row carries the tool, the locator, the ARCA record id and a Media column with the files
+by source artifact without a service), with a conversation view; e-mail (service `email`) is thus an artifact of its
+own, with columns for subject, Cc and Bcc. `other` and the remaining types, such as `event`, get one artifact per
+source artifact, with the main time, all times, text, parties and attributes. Every row carries the tool, the locator, the ARCA record id and a Media column with the files
 of its record. Booleans are written as `True`/`False`, the way lavafuncs stores them. Media go under
 `media/<sha1><ext>`, with `_lava_media_items` and `_lava_media_references` filled in.
 

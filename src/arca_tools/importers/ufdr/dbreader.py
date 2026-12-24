@@ -27,6 +27,9 @@ How the models are assembled (P):
 - Messages of a chat: InstantMessages.ChatId -> Chats.Id. A message whose chat row does not exist is yielded on its
   own and counted. report.xml <RelatedModels> have no link in the database; their rows are models of their own (the
   XML route yields them as records of their own too).
+- Array columns (text[], ...) are report.xml <multiField>s: one value per element, an empty array gives no field
+  (P: Email Labels, FileDownload DownloadURLChains, SearchedItem SearchResults equal by id). A code the reader does
+  not know leaves the field empty; the number is kept under "db".
 - Files: every node with a row in ReportPaths (its Path is the 'Local Path' of report.xml), with its NodesMetaData
   items (values are JSON strings in the database; decoded). This includes nodes that report.xml does not list
   as tagged files but whose content is in the UFDR (maintainer's decision 2026-12-24).
@@ -68,6 +71,19 @@ CODES: dict[tuple[str, str], dict[str, str]] = {
     ("*_*", "Role"): {"0": "General", "1": "To", "2": "From"},          # all party tables
     ("Passwords", "Type"): {"0": "Default", "1": "Key", "2": "Secret", "3": "Token"},   # (S)
     ("ExtractionInfos", "Type"): {"3": "FileSystem"},
+    # Model types mapped since plugin 0.3.0 (P, joined by id, every code 1:1). Only the codes seen are listed; the
+    # same XML enum (e.g. MessageStatus) is not assumed to use the same numbers in another table.
+    ("Emails", "Status"): {"0": "Default", "3": "Read", "4": "Unread"},
+    ("Emails", "Priority"): {"0": "Normal"},
+    ("AppsUsageLogs", "Action"): {"0": "Launch", "1": "Close", "2": "BringToFocus", "3": "SendToBackground"},
+    ("Notifications", "Status"): {"0": "Default", "3": "Read"},
+    ("Notifications", "Type"): {"0": "General"},
+    ("DeviceConnectivities", "ConnectivityMethod"): {"1": "Bluetooth", "4": "WiFi"},
+    ("DeviceConnectivities", "ConnectivityNature"): {"3": "Paired", "4": "Detected"},
+    ("DeviceConnectivities", "DeviceType"): {"0": "Unknown", "12": "LocationTracker"},
+    ("SearchedItems", "Origin"): {"0": "Default", "1": "Unknown"},
+    ("DeviceEvents", "EventType"): {"4": "DeviceLockStatus", "8": "PowerEvent"},
+    ("FileDownloads", "DownloadState"): {"2": "Canceled"},
 }
 NODE_DELETED = {"0": "Unknown", "1": "Intact"}   # Nodes.Deleted -> <file deleted=> (P: 42441 Intact, 280 Unknown)
 
@@ -86,6 +102,8 @@ DB_ONLY = {
     "Locations": {"Confidence", "Map", "NameIsInferred", "PositionAddress"},
     "Chats": {"AttachmentsCount", "ChatStatus", "Identifiers", "IsOwnerParticipant", "LinkCount", "LocationsCount",
               "MessageCount", "Names", "ParticipantsCount", "SharedContactsCount", "UniqueMessageCount"},
+    "Emails": {"AttachmentsCount", "Direction", "ExcludedJumpTargetInUI"},
+    "Notifications": {"NotificationType"},
     "*_*": {"DatePlayed", "DistanceTimeStamp", "IPAddress", "IPAddresses", "NameIsInferred", "ProfileId",
             "RelatedUserProfileId"},
 }
@@ -141,6 +159,40 @@ def interval_text(v: str) -> str:
         return v
     days, h, mi, s = m.groups()
     return (f"{int(days)}." if days else "") + f"{int(h):02d}:{mi}:{s}"
+
+
+def pg_array(v: str) -> list | None:
+    """One-dimensional PostgreSQL array literal ('{a,"b,c",NULL}') -> list of str/None, or None if it is not one.
+    Quoted elements may hold backslash escapes; unquoted NULL is a null element."""
+    if not (v.startswith("{") and v.endswith("}")):
+        return None
+    out, i, body = [], 0, v[1:-1]
+    if not body:
+        return []
+    while i <= len(body):
+        if i < len(body) and body[i] == '"':
+            j, buf = i + 1, []
+            while j < len(body) and body[j] != '"':
+                if body[j] == "\\" and j + 1 < len(body):
+                    j += 1
+                buf.append(body[j])
+                j += 1
+            if j >= len(body):
+                return None
+            out.append("".join(buf))
+            i = j + 1
+        else:
+            j = body.find(",", i)
+            j = len(body) if j < 0 else j
+            item = body[i:j].strip()
+            if "{" in item or '"' in item:
+                return None
+            out.append(None if item == "NULL" else item)
+            i = j
+        if i < len(body) and body[i] != ",":
+            return None
+        i += 1
+    return out
 
 
 class DbSource:
@@ -370,8 +422,18 @@ class DbSource:
                 continue
             name = FIELD_NAMES.get((table, c), c)
             typ = self.types[table].get(c, "")
+            if typ.endswith("[]"):   # report.xml <multiField> (P: Email Labels, FileDownload DownloadURLChains, ...)
+                values = pg_array(v) if v is not None else None
+                if values is None and v is not None:   # not a one-dimensional array: kept as stored
+                    m["fields"][name] = v
+                elif values:
+                    m.setdefault("multi_fields", {})[name] = values
+                m["field_types"][name] = typ
+                continue
             m["field_types"][name] = "TimeStamp" if typ.startswith("timestamp") else typ
             m["fields"][name] = self._value(table, c, v)
+            if v is not None and m["fields"][name] is None:   # unknown code: the field stays empty, the number
+                db_cols[c] = v                                # is kept in raw (key "db")
         for c, (ref_table, field) in REFS.items():
             if c in cols and row[c] and ref_table in self.columns:
                 ref = self._select(ref_table, 'WHERE "Id" = ?', (row[c],)).fetchone()

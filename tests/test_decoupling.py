@@ -42,7 +42,7 @@ def test_lava_main_time_prefers_common_role():
 def package(arca_spec, tmp_path_factory) -> Path:
     from arca_tools.importers.ufdr.importer import import_ufdr
     d = tmp_path_factory.mktemp("decoupling")
-    make_ufdr(d / "s.ufdr", "--chats", "3", "--messages-per-chat", "6", "--attachment-every", "4")
+    make_ufdr(d / "s.ufdr", "--chats", "3", "--messages-per-chat", "6", "--attachment-every", "4", "--core-types")
     import_ufdr(d / "s.ufdr", d / "p.arca", arca_spec / "schemas" / "0.1", progress=lambda m: None)
     return d / "p.arca"
 
@@ -76,7 +76,7 @@ def test_lava_export_does_not_depend_on_ufed(package, tmp_path, monkeypatch, cha
         monkeypatch.setattr(lava.ArcaPackage, name, lambda self, original=original: map(change, original(self)))
     lava.export(package, tmp_path / "after", progress=lambda m: None)
     before, after = rows(tmp_path / "before"), rows(tmp_path / "after")
-    assert sum(map(len, before.values())) == 36
+    assert sum(map(len, before.values())) == 56   # 36 + 20 records of --core-types
 
     def plain(tables):   # passed-through content may differ in names (rename) or as a whole (raw), nothing else
         text = json.dumps({t: [{k: v for k, v in r.items() if not (change is change_raw and k == "raw")} for r in rs]

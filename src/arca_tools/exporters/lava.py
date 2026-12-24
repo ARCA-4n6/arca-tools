@@ -13,9 +13,10 @@ appended to the package journal as an export.done event; otherwise the package i
 The package is opened read-only. Records are streamed from the containers (records*.jsonl) in one pass, so
 the optional position index index.sqlite is not needed; file content is found through the ZIP central
 directory. Exported are records, not raw device files: one LAVA artifact per record type (messages: one per service,
-or per source artifact if the record has no service; other and types without their own table: one per source
-artifact). Every row carries the ARCA record id, the tool and the locator, so a row in LAVA can be traced back to
-the package and from there to the original input. Every row also has a Media column with the files of its record
+or per source artifact if the record has no service, so e-mail (service email) is an artifact of its own; other and
+types without their own table, such as event: one per source artifact, with the main time, all times, text, parties
+and attrs as they are). Every row carries the ARCA record id, the tool and the locator, so a row in LAVA can be
+traced back to the package and from there to the original input. Every row also has a Media column with the files of its record
 and a Missing Files column listing files the source named but did not deliver (missing_files, spec 5.2).
 
 LAVA structure written as the LEAPPs write it (checked 2026-12-21 against ALEAPP scripts/lavafuncs.py and
@@ -96,8 +97,9 @@ def missing_text(missing: list) -> str | None:
         lines.append(f"{m.get('role')} ({m.get('reason')})" + (" - " + "; ".join(known) if known else ""))
     return "\n".join(lines) or None
 
-MESSAGE_COLS = [("Timestamp", "datetime"), "Time Role", "Direction", "Sender", "Sender Name", "Recipients", "Message",
-                "Thread ID", "Thread", "Status", ("Read", "datetime"), "Deleted", ("Media", "media"), "Service"]
+MESSAGE_COLS = [("Timestamp", "datetime"), "Time Role", "Direction", "Sender", "Sender Name", "Recipients", "Cc", "Bcc",
+                "Subject", "Message", "Thread ID", "Thread", "Status", ("Read", "datetime"), "Deleted", ("Media", "media"),
+                "Service"]
 CALL_COLS = [("Timestamp", "datetime"), "Time Role", "Direction", "Number", "Name", "Duration", "Status", "Media Type",
              "Service", "Deleted", "Text", ("Media", "media")]
 CONTACT_COLS = ["Name", "Phone Numbers", "E-Mail Addresses", "Other Identifiers", ("Created", "datetime"),
@@ -109,7 +111,8 @@ WEB_COLS = [("Timestamp", "datetime"), "Time Role", "URL", "Title", "Scope", "Br
 APP_USAGE_COLS = [("Timestamp", "datetime"), "Time Role", "App", "App Name", "Activity", "Activity As Stored",
                   "Duration", "Launch Count", "Period", "Component", "User", "Deleted", "Attributes",
                   ("Media", "media")]
-OTHER_COLS = [("Timestamp", "datetime"), "Time Role", "All Times", "Attributes", "Raw", ("Media", "media")]
+OTHER_COLS = [("Timestamp", "datetime"), "Time Role", "All Times", "Text", "Parties", "Attributes", "Raw",
+              ("Media", "media")]
 CONVERSATION_VIEW = {"conversationDiscriminatorColumn": "Thread ID", "conversationLabelColumn": "Thread",
                      "textColumn": "Message", "directionColumn": "Direction", "directionSentValue": "outgoing",
                      "timeColumn": "Timestamp", "senderColumn": "Sender", "sentMessageLabelColumn": "Sender",
@@ -400,10 +403,11 @@ def export(pkg_path: Path, out: Path, types=ALL_TYPES, media: bool = True,
         role, utc = pick_time(r["times"])
         read = next((u for ro, u in r["times"] if ro == "read"), None)
         frm = next((p for p in r["parties"] if p[0] == "from"), None)
-        to = [p[1] for p in r["parties"] if p[0] == "to"]
+        to, cc, bcc = ([p[1] for p in r["parties"] if p[0] == prole] for prole in ("to", "cc", "bcc"))
         thread = a.get("thread") or {}
         add(k, [unix(utc), role, a.get("direction"), frm[1] if frm else None, frm[2] if frm else None,
-                ", ".join(to) or None, r["text"], thread.get("id"), thread.get("label"), a.get("status"),
+                ", ".join(to) or None, ", ".join(cc) or None, ", ".join(bcc) or None, a.get("subject"),
+                r["text"], thread.get("id"), thread.get("label"), a.get("status"),
                 unix(read), a.get("deleted"), media_cell(r, name, "message"), a.get("service")] + prov(r))
 
     def do_call(r):
@@ -456,7 +460,8 @@ def export(pkg_path: Path, out: Path, types=ALL_TYPES, media: bool = True,
         src = a.get("source_artifact") or r["type"]
         table_for("other", src, f"ARCA {src}", OTHER_COLS)
         role, utc = pick_time(r["times"])
-        add(f"other:{src}", [unix(utc), role, json.dumps(r["times"], ensure_ascii=False),
+        parties = "\n".join(f"{p[0]}: {p[1]}" + (f" ({p[2]})" if p[2] else "") for p in r["parties"]) or None
+        add(f"other:{src}", [unix(utc), role, json.dumps(r["times"], ensure_ascii=False), r["text"], parties,
                              json.dumps(a, ensure_ascii=False),
                              json.dumps(r["raw"], ensure_ascii=False, sort_keys=True),
                              media_cell(r, f"ARCA {src}", "other")] + prov(r))

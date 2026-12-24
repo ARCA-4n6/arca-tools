@@ -25,6 +25,7 @@ Test cases (on request):
 --xml-duplicate: one chat message is listed in report.xml a second time at top level (as sauce.py describes).
 --db-compression zstd: the dump announces zstd compression, which the standard library cannot read (fallback).
 --all-call-statuses: one call per known call status word plus one unknown word.
+--core-types: the model types that have a core type since ufdr-importer 0.3.0, incomplete ones included (core_types).
 
 Phone numbers use the unassigned +999 prefix, addresses example.invalid.
 """
@@ -61,10 +62,19 @@ CODE = {"Deleted": {"Unknown": "0", "Intact": "1", "Deleted": "2", "Trash": "3"}
         "MessageStatus": {"Default": "0", "Sent": "1", "Read": "3", "Unread": "4", "Delivered": "9"},
         "InstantMessageType": {"AppMessage": "0", "Sms": "1", "Mms": "2", "Rcs": "4"},
         "ChatType": {"Unknown": "0", "OneOnOne": "1", "Group": "2"},
-        "PartyRole": {"General": "0", "To": "1", "From": "2"}}
+        "PartyRole": {"General": "0", "To": "1", "From": "2"},
+        # model types of --core-types; "SomethingNew" stands for a word/code the reader does not know
+        "MailPriority": {"Normal": "0"},
+        "AppAction": {"Launch": "0", "Close": "1", "BringToFocus": "2", "SendToBackground": "3", "SomethingNew": "77"},
+        "NotificationType": {"General": "0"},
+        "ConnectivityMethod": {"Bluetooth": "1", "WiFi": "4"},
+        "ConnectivityNature": {"Paired": "3", "Detected": "4"},
+        "DeviceType": {"Unknown": "0", "LocationTracker": "12"},
+        "SearchItemOrigin": {"Default": "0", "Unknown": "1"},
+        "DeviceEventTypes": {"DeviceLockStatus": "4", "PowerEvent": "8", "SomethingNew": "77"},
+        "FileDownloadState": {"Canceled": "2"}}
 SQL = {"TimeStamp": "timestamp without time zone", "Boolean": "boolean", "TimeSpan": "interval",
-       "CallDirection": "integer", "CallStatus": "integer", "MessageStatus": "integer",
-       "InstantMessageType": "integer", "ChatType": "integer", "PartyRole": "integer"}
+       "Int32": "integer", "Int64": "bigint", "String[]": "text[]", **{k: "integer" for k in CODE if k != "Deleted"}}
 NULL_UUID = "00000000-0000-0000-0000-000000000000"
 
 
@@ -81,6 +91,10 @@ def db_ts(dt: datetime.datetime) -> str:
 
 
 def field(name: str, ftype: str, value) -> str:
+    if ftype.endswith("[]"):   # <multiField>; database.db: an array column
+        inner = ftype[:-2]
+        return (f'<multiField name="{name}" type="{inner}">'
+                + "".join(f'<value type="{inner}"><![CDATA[{v}]]></value>' for v in value or ()) + "</multiField>")
     if value is None or value == "":
         return f'<field name="{name}" type="{ftype}"><empty /></field>'
     if ftype == "TimeStamp":
@@ -135,6 +149,9 @@ class Gen:
                 col = "ChatId" if (table == "Chats" and name == "Id") else name
                 if value is None or value == "":
                     row[col] = None
+                elif ftype.endswith("[]"):   # PostgreSQL array literal, every element quoted
+                    row[col] = "{" + ",".join('"' + v.replace("\\", "\\\\").replace('"', '\\"') + '"'
+                                              for v in value) + "}"
                 elif ftype == "TimeStamp":
                     row[col] = db_ts(value)
                 elif ftype == "Boolean":
@@ -169,6 +186,107 @@ def png(payload: bytes) -> bytes:
             + chunk(b"tEXt", b"Comment\x00" + payload) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
 
 
+def core_types(a, g: Gen, models: list, tagged, owner: str) -> None:
+    """Models with a core type since ufdr-importer 0.3.0, with the field names and codes of a real UFDR 8.5. Each type
+    has a complete model; besides: an e-mail without Body but with Snippet, a VisitedPage without LastVisited and one
+    without Url, an AppsUsageLog without StartTime and one without Identifier, an ApplicationUsage without ActiveTime
+    and LaunchCount, and a Notification without TimeStamp among the RelatedModels of an InstalledApplication that has a
+    time. With --db-extras also an AppsUsageLog Action and a DeviceEvent EventType that the importer does not know
+    (report.xml: a new word, database.db: a new code)."""
+    t0 = BASE_TIME + datetime.timedelta(days=40)
+    at = lambda minutes: t0 + datetime.timedelta(minutes=minutes)   # noqa: E731
+
+    def add(table, mtype, fields, children="", deleted="Intact", mid=None):
+        xml, mid = g.model(table, mtype, fields, deleted, children, mid=mid)
+        models.append((mtype, xml))
+        return mid
+
+    # Email: From (owner), To, Cc, one stored and one missing attachment; a second one without Body
+    eid = g.uuid()
+    frm = g.party("Emails_From", eid, "owner@example.invalid", "Synthetic Owner", "From", True)
+    to = g.party("Emails_To", eid, "peer@example.invalid", "Synthetic Peer", "To", False)
+    cc = g.party("Emails_Cc", eid, "copy@example.invalid", None, None, False)
+    fid, local = tagged("Image", "mail-photo.png", "/data/media/0/Download/mail-photo.png", png(b"mail photo"), at(0))
+    att, _ = g.model("Attachments", "Attachment", [("Filename", "String", "mail-photo.png"),
+                                                   ("ContentType", "String", "image/png")],
+                     db_extra={"NodeId": fid, "EmailDtoId": eid}, model_table=False)
+    att = att.replace('type="Attachment"', f'type="Attachment" file_id={quoteattr(fid)}', 1)
+    att = att.replace("</model>", field("attachment_extracted_path", "String", local) + "</model>")
+    gone, _ = g.model("Attachments", "Attachment", [("Filename", "String", "invoice.pdf")],
+                      db_extra={"NodeId": g.uuid(), "EmailDtoId": eid}, model_table=False)
+    add("Emails", "Email", [("Source", "String", "Gmail"), ("Account", "String", "owner@example.invalid"),
+                            ("Subject", "String", "Synthetic subject"), ("Body", "String", "Synthetic mail body"),
+                            ("TimeStamp", "TimeStamp", at(1)), ("Status", "MessageStatus", "Read"),
+                            ("Priority", "MailPriority", "Normal"), ("Folder", "String", "Sent"),
+                            ("Labels", "String[]", ["Sent", "Important"])],
+        '<modelField name="From" type="Party">' + frm + "</modelField>"
+        + '<multiModelField name="To" type="Party">' + to + "</multiModelField>"
+        + '<multiModelField name="Cc" type="Party">' + cc + "</multiModelField>"
+        + '<multiModelField name="Attachments" type="Attachment">' + att + gone + "</multiModelField>", mid=eid)
+    eid = g.uuid()
+    frm = g.party("Emails_From", eid, "peer@example.invalid", None, "From", False)
+    add("Emails", "Email", [("Source", "String", "Gmail"), ("Subject", "String", "Snippet only"),
+                            ("Snippet", "String", "Synthetic snippet"), ("TimeStamp", "TimeStamp", at(2)),
+                            ("Status", "MessageStatus", "Unread")],
+        '<modelField name="From" type="Party">' + frm + "</modelField>", mid=eid)
+    # VisitedPage
+    add("VisitedPages", "VisitedPage", [("Source", "String", "Chrome"), ("Url", "String", "https://example.invalid/a"),
+                                        ("Title", "String", "Synthetic page"), ("VisitCount", "Int32", "3"),
+                                        ("LastVisited", "TimeStamp", at(3))])
+    add("VisitedPages", "VisitedPage", [("Source", "String", "Chrome"), ("Url", "String", "https://example.invalid/b"),
+                                        ("VisitCount", "Int32", "0")])
+    add("VisitedPages", "VisitedPage", [("Source", "String", "Chrome"), ("LastVisited", "TimeStamp", at(4))])
+    # AppsUsageLog
+    for action, app, when in (("Launch", "com.example.one", at(5)), ("BringToFocus", "com.example.one", at(6)),
+                              ("SomethingNew", "com.example.one", at(7)), ("Close", None, at(8)),
+                              ("SendToBackground", "com.example.two", None)):
+        if action == "SomethingNew" and not a.db_extras:
+            continue
+        add("AppsUsageLogs", "AppsUsageLog", [("Source", "String", "Usage Stats"), ("Identifier", "String", app),
+                                              ("Action", "AppAction", action), ("StartTime", "TimeStamp", when)])
+    # ApplicationUsage
+    add("ApplicationUsages", "ApplicationUsage",
+        [("Source", "String", "Digital Wellbeing"), ("Identifier", "String", "com.example.one"),
+         ("Name", "String", "Example One"), ("LaunchCount", "Int32", "5"), ("ActiveTime", "TimeSpan", "1.02:03:04.5"),
+         ("BackgroundTime", "TimeSpan", "00:00:10"), ("LastLaunch", "TimeStamp", at(9)),
+         ("StartTime", "TimeStamp", at(0)), ("EndTime", "TimeStamp", at(60))])
+    add("ApplicationUsages", "ApplicationUsage",
+        [("Source", "String", "Digital Wellbeing"), ("Identifier", "String", "com.example.two"),
+         ("StartTime", "TimeStamp", at(0)), ("EndTime", "TimeStamp", at(60))])
+    # Notification (with a participant), and one without time below an InstalledApplication
+    nid = g.uuid()
+    part = g.party("Notifications_Participants", nid, "+999 5000000", "Synthetic Sender", "General", False)
+    add("Notifications", "Notification",
+        [("Source", "String", "Messenger"), ("Subject", "String", "Synthetic title"),
+         ("Body", "String", "Synthetic notification text"), ("Status", "MessageStatus", "Read"),
+         ("Type", "NotificationType", "General"), ("TimeStamp", "TimeStamp", at(10))],
+        '<multiModelField name="Participants" type="Party">' + part + "</multiModelField>", mid=nid)
+    related, _ = g.model("Notifications", "Notification", [("Source", "String", "Store"),
+                                                           ("Subject", "String", "Related, no time")])
+    add("InstalledApplications", "InstalledApplication",
+        [("Identifier", "String", "com.example.store"), ("PurchaseDate", "TimeStamp", at(11))],
+        "<RelatedModels>" + related + "</RelatedModels>")
+    # DeviceConnectivity, SearchedItem, DeviceEvent, FileDownload
+    add("DeviceConnectivities", "DeviceConnectivity",
+        [("Source", "String", "Bluetooth"), ("ConnectivityMethod", "ConnectivityMethod", "Bluetooth"),
+         ("ConnectivityNature", "ConnectivityNature", "Paired"), ("DeviceName", "String", "Synthetic Headset"),
+         ("DeviceType", "DeviceType", "Unknown"), ("StartTime", "TimeStamp", at(12))])
+    add("SearchedItems", "SearchedItem",
+        [("Source", "String", "Chrome"), ("Value", "String", "synthetic search"), ("Origin", "SearchItemOrigin", "Default"),
+         ("TimeStamp", "TimeStamp", at(13)), ("SearchResults", "String[]", ["https://example.invalid/result"])])
+    for k, (etype, value) in enumerate((("DeviceLockStatus", "Unlocked"), ("PowerEvent", "Power off"),
+                                        ("SomethingNew", "Odd"))):
+        if etype == "SomethingNew" and not a.db_extras:
+            continue
+        add("DeviceEvents", "DeviceEvent", [("Source", "String", "System"), ("EventType", "DeviceEventTypes", etype),
+                                            ("Value", "String", value), ("StartTime", "TimeStamp", at(14 + k))])
+    add("FileDownloads", "FileDownload",
+        [("Source", "String", "Chrome"), ("Url", "String", "https://example.invalid/file.zip"),
+         ("DownloadState", "FileDownloadState", "Canceled"), ("FileSize", "Int64", "1024"),
+         ("BytesReceived", "Int64", "0"), ("StartTime", "TimeStamp", at(20)), ("EndTime", "TimeStamp", at(21)),
+         ("DownloadURLChains", "String[]", ["https://example.invalid/r", "https://example.invalid/file.zip"])])
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("out", type=Path)
@@ -200,6 +318,9 @@ def main(argv=None) -> int:
                     help="also write incomplete items as seen in real UFDRs: messages without body whose attachment "
                          "is a tagged file without content, has only a URL, or is absent; a call without TimeStamp "
                          "and parties; a contact without name and entries; a location without TimeStamp")
+    ap.add_argument("--core-types", action="store_true",
+                    help="also write Email, VisitedPage, AppsUsageLog, ApplicationUsage, Notification, "
+                         "DeviceConnectivity, SearchedItem, DeviceEvent and FileDownload models (see core_types)")
     ap.add_argument("--seed", type=int, default=1)
     a = ap.parse_args(argv)
     if a.out.exists():
@@ -419,7 +540,9 @@ def main(argv=None) -> int:
         xml, _ = g.model("Contacts", "Contact", [("Source", "String", "Phone")])
         models.append(("Contact", xml))
         location(900, with_time=False, name=False)
-    info_items = [("0", "DeviceInfoSelectedManufacturer", "Synthetic"), ("0", "IMEI", "000000000000000")]
+    if a.core_types:
+        core_types(a, g, models, tagged, owner)
+    info_items =[("0", "DeviceInfoSelectedManufacturer", "Synthetic"), ("0", "IMEI", "000000000000000")]
     if a.sim:
         info_items.append(("1", "ICCID", "89000000000000000000"))
     if a.no_device_info:

@@ -40,6 +40,50 @@ location
   call), EndTime -> end. label = Name, else PositionAddress. GpsHorizontalAccuracy kept as
   x-ufed.gps_horizontal_accuracy (unit not documented).
 Chat -> one `other` record for the chat itself (participants, times), its messages as above.
+
+Model types with a core type since plugin 0.3.0 (field names checked on a real report.xml and database.db 8.5 and
+against UFEDLib, github.com/SEilers/UFEDLib commit df2b125, MIT; the database codes are in dbreader.CODES). Values
+without a clear counterpart give null or `other`; the word as stored stays in the `..._as_stored` field of the type or
+in x-ufed.*. A time the source does not explain keeps the role x-ufed.<field name in lowercase>, as on `other`.
+email (Email) -> message
+- service = email (Source as stored in x-ufed.source). text = Body (an empty Body stays null, also if Snippet has
+  text), subject = Subject. Parties From -> from, To -> to, Cc -> cc, Bcc -> bcc, as for messages. TimeStamp -> role
+  message. Attachments, status, deleted and direction by the rules of messages (From IsPhoneOwner, else unknown).
+- Folder, Labels, Priority, Snippet, EmailHeader, Account, Status as stored -> x-ufed.*. thread stays null.
+VisitedPage -> web_visit
+- scope = url (one entry per URL with its last visit; the real UFDR has VisitCount and few URLs listed twice per
+  Source), url = Url, title = Title, browser = Source, visit_count = VisitCount as stored (also 0),
+  LastVisited -> role last_visited. UrlCacheFile, UsagePattern -> x-ufed.*.
+AppsUsageLog -> app_usage
+- app = Identifier, StartTime -> start, EndTime -> end, activity_as_stored = Action, activity by APP_ACTIVITY (Launch
+  -> launch, BringToFocus -> foreground, SendToBackground -> background, Close -> stop; every other word -> other).
+  None of these is in_focus: the model has one time per state change, not an interval. Source -> x-ufed.source.
+ApplicationUsage -> app_usage
+- app = Identifier, app_name = Name, launch_count = LaunchCount, duration_s = ActiveTime, LastLaunch -> last_used.
+  activity = summary if ActiveTime or LaunchCount is there, else other. period stays null: StartTime and EndTime
+  (roles x-ufed.starttime, x-ufed.endtime) span the aggregated time, but the model does not name the period.
+- BackgroundTime, ActivationCount, LastUsageDuration, ActiveTime as stored, LastScreenshot, OSUserId, Source ->
+  x-ufed.*.
+Notification -> event
+- category = notification, title = Subject, text = Body, state_as_stored = Status, subject = Source (a name, not a
+  package id, so not app), TimeStamp -> role x-ufed.timestamp. Attachments -> files / missing_files (role
+  attachment). Parties To -> x-ufed.to, Participants -> x-ufed.participants. Type -> x-ufed.notification_type.
+DeviceConnectivity -> event
+- category = connectivity, subject = ConnectivityMethod, state_as_stored = ConnectivityNature, value = DeviceName,
+  StartTime -> start. DeviceType, Source -> x-ufed.*.
+SearchedItem -> event
+- category = search, value = Value, TimeStamp -> role x-ufed.timestamp. Origin, Account, SearchResults, Source ->
+  x-ufed.* (Position stays in raw).
+DeviceEvent -> event
+- subject = EventType, state_as_stored = Value, StartTime -> start, EndTime -> end, category by DEVICE_EVENT_CATEGORY
+  (DeviceLockStatus -> device_state, PowerEvent -> power; every other word -> other). Source -> x-ufed.source.
+FileDownload -> event
+- category = download, url = Url, outcome = DownloadState, StartTime -> start, EndTime -> end. TargetPath, FileSize,
+  BytesReceived, DownloadURLChains, Source -> x-ufed.*.
+web_visit, app_usage and event need a time, web_visit a URL and app_usage an app (schema). A model without one of them
+is kept as other with x-arca-tools.intended_type (importers.common); a model from RelatedModels never takes the time of
+its parent.
+
 everything else -> other, with every TimeStamp field as a time with role x-ufed.<field name in lowercase>.
 
 message kind: text if Body, else media if an attachment is stored, else location if the model has a Position
@@ -70,7 +114,10 @@ import re
 from arca_tools.importers.common import missing_file
 
 # 0.2.0: neutral locators model=<id> / file=<id> for both sources (record ids changed, spec 6.2)
-PLUGIN = {"name": "ufdr-importer", "version": "0.2.0"}
+# 0.3.0: Email, VisitedPage, AppsUsageLog, ApplicationUsage, Notification, DeviceConnectivity, SearchedItem,
+#        DeviceEvent and FileDownload get their core type; the record id contains the type, so these records get new
+#        ids once (spec 6.2). Locators and all other record ids stay.
+PLUGIN = {"name": "ufdr-importer", "version": "0.3.0"}
 TZ_RE = re.compile(r"(Z|[+-]\d{2}:\d{2})$")
 DUR_RE = re.compile(r"^(?:(\d+)\.)?(\d{1,2}):(\d{2}):(\d{2})(?:\.(\d+))?$")
 PHONE_RE = re.compile(r"^\+?[\d\s()./-]{5,}$")
@@ -84,6 +131,16 @@ CALL_STATUS = {"missed": "missed", "rejected": "rejected", "blocked": "blocked",
 # Contact entry model types (real report.xml 8.5: EmailAddress; EMailAddress as in UFEDLib is accepted too)
 ENTRY_TYPES = {"PhoneNumber", "EmailAddress", "EMailAddress", "UserID", "WebAddress"}
 ENTRY_KINDS = {"PhoneNumber": "phone", "EmailAddress": "email", "EMailAddress": "email", "UserID": "user_id"}
+# AppsUsageLog Action (real report.xml 8.5: Launch, Close, BringToFocus, SendToBackground) -> app_usage activity.
+# Only words whose meaning is plain; every other word -> other (the word stays in activity_as_stored).
+APP_ACTIVITY = {"launch": "launch", "bringtofocus": "foreground", "sendtobackground": "background", "close": "stop"}
+# DeviceEvent EventType (real report.xml 8.5: DeviceLockStatus, PowerEvent) -> event category; else other.
+DEVICE_EVENT_CATEGORY = {"devicelockstatus": "device_state", "powerevent": "power"}
+# UFED model type -> Mapper method (see the module docstring)
+CORE_MODELS = {"Email": "email", "VisitedPage": "web_visit", "AppsUsageLog": "apps_usage_log",
+               "ApplicationUsage": "application_usage", "Notification": "notification",
+               "DeviceConnectivity": "device_connectivity", "SearchedItem": "searched_item",
+               "DeviceEvent": "device_event", "FileDownload": "file_download"}
 
 
 def utc(text: str | None, assume_utc: bool = False) -> str | None:
@@ -220,6 +277,55 @@ def as_float(v) -> float | None:
         return None
 
 
+def duration_s(text: str | None) -> float | int | None:
+    """Seconds of a UFED TimeSpan '[d.]hh:mm:ss[.f]' (database.db intervals are given in the same form)."""
+    d = DUR_RE.match(text or "")
+    if not d:
+        return None
+    s = int(d[1] or 0) * 86400 + int(d[2]) * 3600 + int(d[3]) * 60 + int(d[4])
+    return s + float("0." + d[5]) if d[5] else s
+
+
+def multi(m: dict, name: str) -> list | None:
+    """Values of a multiField; a single field of that name (database.db keeps some as text) as a list of one."""
+    values = (m.get("multi_fields") or {}).get(name)
+    if values is None and f(m, name):
+        values = [f(m, name)]
+    values = [v for v in values or () if v]
+    return values or None
+
+
+def put(attrs: dict, pairs) -> dict:
+    """Add (key, value) pairs whose value is not empty."""
+    for k, v in pairs:
+        if v not in (None, "", []):
+            attrs[k] = v
+    return attrs
+
+
+def owner_direction(frm: dict | None, m: dict) -> str:
+    """Message direction from the From party's IsPhoneOwner, else the field FromIsOwner (statements of the tool)."""
+    owner = boolean(f(frm, "IsPhoneOwner"))
+    if owner is None:
+        owner = boolean(f(m, "FromIsOwner"))
+    return {True: "outgoing", False: "incoming"}.get(owner, "unknown")
+
+
+def message_kind(m: dict, body, files, missing) -> str | None:
+    kind = "text" if body else ("media" if files else None)
+    if kind is None and m.get("models", {}).get("Position"):
+        kind = "location"   # a shared location: the model carries a Position and nothing else to show
+    elif kind is None and missing:
+        kind = "media"
+    elif kind is None and m.get("multi_models", {}).get("SharedContacts"):
+        kind = "contact"
+    return kind
+
+
+def lookup(table: dict, word: str | None, default: str) -> str:
+    return table.get((word or "").strip().lower(), default)
+
+
 class Mapper:
     """Turns models into records. `resolve_file(file_id, local_path)` returns a stored sha256 or None;
     `describe_file(file_id)` returns what the tagged file says about a file without content (name, original_path)
@@ -263,11 +369,8 @@ class Mapper:
 
     def message(self, m: dict, chat: dict | None) -> dict:
         frm = m.get("models", {}).get("From")
-        owner = boolean(f(frm, "IsPhoneOwner"))
-        if owner is None:
-            owner = boolean(f(m, "FromIsOwner"))
-        direction = {True: "outgoing", False: "incoming"}.get(owner, "unknown")
-        parties = [p for p in [party("from", frm)] if frm] + [party("to", t) for t in m.get("multi_models", {}).get("To", [])]
+        direction = owner_direction(frm, m)
+        parties =[p for p in [party("from", frm)] if frm] + [party("to", t) for t in m.get("multi_models", {}).get("To", [])]
         parties = [p for p in parties if p]
         files, missing = self.attachments(m)
         body = f(m, "Body")
@@ -279,13 +382,7 @@ class Mapper:
             thread = {"id": f(m, "ChatId"), "label": None, "is_group": None}
         source = f(m, "Source") or (chat or {}).get("fields", {}).get("Source")
         status = f(m, "Status")
-        kind = "text" if body else ("media" if files else None)
-        if kind is None and m.get("models", {}).get("Position"):
-            kind = "location"   # a shared location: the model carries a Position and nothing else to show
-        elif kind is None and missing:
-            kind = "media"
-        elif kind is None and m.get("multi_models", {}).get("SharedContacts"):
-            kind = "contact"
+        kind = message_kind(m, body, files, missing)
         attrs = {"direction": direction, "service": source.lower() if source else None,
                  "kind": kind, "thread": thread,
                  "source_message_id": f(m, "Identifier"),
@@ -320,12 +417,7 @@ class Mapper:
             x = party(role, p)
             if x:
                 parties.append(x)
-        dur = DUR_RE.match(f(m, "Duration") or "")
-        duration = None
-        if dur:
-            duration = int(dur[1] or 0) * 86400 + int(dur[2]) * 3600 + int(dur[3]) * 60 + int(dur[4])
-            if dur[5]:
-                duration += float("0." + dur[5])
+        duration = duration_s(f(m, "Duration"))
         video = boolean(f(m, "VideoCall"))
         call_status = f(m, "Status") or f(m, "Type")
         attrs = {"direction": direction, "duration_s": duration,
@@ -374,6 +466,106 @@ class Mapper:
         return {"type": "location", "locator": locator(m),
                 "times": timed_fields(m, {"TimeStamp": "x-ufed.timestamp", "EndTime": "end"}),
                 "parties": [], "text": None, "files": [], "attrs": attrs, "raw": m}
+
+    # ------------------------------------------------------------ model types with a core type since 0.3.0
+    def _base(self, m: dict, rtype: str, times: dict[str, str], attrs: dict, extra=(), parties=(), text=None,
+              files=None, missing=None) -> dict:
+        """Record of rtype: attrs plus deleted, source_artifact, the common x-ufed fields and `extra` (x-ufed fields
+        as stored, empty ones left out)."""
+        attrs = dict(attrs, deleted=deleted(m), source_artifact=f"UFED {m['type']}", **ufed_common(m))
+        rec = {"type": rtype, "locator": locator(m), "times": timed_fields(m, times),
+               "parties": [p for p in parties if p], "text": text, "files": files or [],
+               "attrs": put(attrs, extra), "raw": m}
+        if missing:
+            rec["missing_files"] = missing
+        return rec
+
+    def email(self, m: dict) -> dict:
+        frm = m.get("models", {}).get("From")
+        mm = m.get("multi_models", {})
+        parties = [party("from", frm)] if frm else []
+        for field, role in (("To", "to"), ("Cc", "cc"), ("Bcc", "bcc")):
+            parties += [party(role, p) for p in mm.get(field, [])]
+        files, missing = self.attachments(m)
+        body, status = f(m, "Body"), f(m, "Status")
+        attrs = {"direction": owner_direction(frm, m), "service": "email",
+                 "kind": message_kind(m, body, files, missing), "thread": None,
+                 "source_message_id": f(m, "Identifier"),
+                 "status": MSG_STATUS.get((status or "").lower(), "unknown" if status else None),
+                 "subject": f(m, "Subject")}
+        return self._base(m, "message", {"TimeStamp": "message"}, attrs,
+                          [("x-ufed.status", status), ("x-ufed.source", f(m, "Source")),
+                           ("x-ufed.folder", f(m, "Folder")), ("x-ufed.labels", multi(m, "Labels")),
+                           ("x-ufed.priority", f(m, "Priority")), ("x-ufed.snippet", f(m, "Snippet")),
+                           ("x-ufed.email_header", f(m, "EmailHeader")), ("x-ufed.account", f(m, "Account"))],
+                          parties, body, files, missing)
+
+    def web_visit(self, m: dict) -> dict:
+        count = as_int(f(m, "VisitCount"))
+        attrs = {"url": f(m, "Url"), "scope": "url", "title": f(m, "Title"), "browser": f(m, "Source"),
+                 "visit_count": count}
+        return self._base(m, "web_visit", {"LastVisited": "last_visited"}, attrs,
+                          [("x-ufed.visit_count", f(m, "VisitCount") if count is None else None),
+                           ("x-ufed.url_cache_file", f(m, "UrlCacheFile")),
+                           ("x-ufed.usage_pattern", multi(m, "UsagePattern"))])
+
+    def apps_usage_log(self, m: dict) -> dict:
+        action = f(m, "Action")
+        attrs = {"app": f(m, "Identifier"), "activity": lookup(APP_ACTIVITY, action, "other"),
+                 "activity_as_stored": action}
+        return self._base(m, "app_usage", {"StartTime": "start", "EndTime": "end"}, attrs,
+                          [("x-ufed.source", f(m, "Source"))])
+
+    def application_usage(self, m: dict) -> dict:
+        active, launches = duration_s(f(m, "ActiveTime")), as_int(f(m, "LaunchCount"))
+        attrs = {"app": f(m, "Identifier"), "app_name": f(m, "Name"), "duration_s": active, "launch_count": launches,
+                 "activity": "summary" if active is not None or launches is not None else "other"}
+        return self._base(m, "app_usage", {"LastLaunch": "last_used", "StartTime": "x-ufed.starttime",
+                                           "EndTime": "x-ufed.endtime"}, attrs,
+                          [("x-ufed.active_time", f(m, "ActiveTime")),
+                           ("x-ufed.launch_count", f(m, "LaunchCount") if launches is None else None),
+                           ("x-ufed.background_time", f(m, "BackgroundTime")),
+                           ("x-ufed.activation_count", f(m, "ActivationCount")),
+                           ("x-ufed.last_usage_duration", f(m, "LastUsageDuration")),
+                           ("x-ufed.last_screenshot", f(m, "LastScreenshot")),
+                           ("x-ufed.os_user_id", f(m, "OSUserId")), ("x-ufed.source", f(m, "Source"))])
+
+    def notification(self, m: dict) -> dict:
+        mm = m.get("multi_models", {})
+        parties = [party("x-ufed.to", p) for p in mm.get("To", [])] + \
+                  [party("x-ufed.participants", p) for p in mm.get("Participants", [])]
+        files, missing = self.attachments(m)
+        attrs = {"category": "notification", "subject": f(m, "Source"), "title": f(m, "Subject"),
+                 "state_as_stored": f(m, "Status")}
+        return self._base(m, "event", {"TimeStamp": "x-ufed.timestamp"}, attrs,
+                          [("x-ufed.notification_type", f(m, "Type"))], parties, f(m, "Body"), files, missing)
+
+    def device_connectivity(self, m: dict) -> dict:
+        attrs = {"category": "connectivity", "subject": f(m, "ConnectivityMethod"),
+                 "state_as_stored": f(m, "ConnectivityNature"), "value": f(m, "DeviceName")}
+        return self._base(m, "event", {"StartTime": "start"}, attrs,
+                          [("x-ufed.device_type", f(m, "DeviceType")), ("x-ufed.source", f(m, "Source"))])
+
+    def searched_item(self, m: dict) -> dict:
+        attrs = {"category": "search", "value": f(m, "Value")}
+        return self._base(m, "event", {"TimeStamp": "x-ufed.timestamp"}, attrs,
+                          [("x-ufed.origin", f(m, "Origin")), ("x-ufed.account", f(m, "Account")),
+                           ("x-ufed.search_results", multi(m, "SearchResults")), ("x-ufed.source", f(m, "Source"))])
+
+    def device_event(self, m: dict) -> dict:
+        event_type = f(m, "EventType")
+        attrs = {"category": lookup(DEVICE_EVENT_CATEGORY, event_type, "other"), "subject": event_type,
+                 "state_as_stored": f(m, "Value")}
+        return self._base(m, "event", {"StartTime": "start", "EndTime": "end"}, attrs,
+                          [("x-ufed.source", f(m, "Source"))])
+
+    def file_download(self, m: dict) -> dict:
+        attrs = {"category": "download", "url": f(m, "Url"), "outcome": f(m, "DownloadState")}
+        return self._base(m, "event", {"StartTime": "start", "EndTime": "end"}, attrs,
+                          [("x-ufed.target_path", f(m, "TargetPath")), ("x-ufed.file_size", f(m, "FileSize")),
+                           ("x-ufed.bytes_received", f(m, "BytesReceived")),
+                           ("x-ufed.download_url_chains", multi(m, "DownloadURLChains")),
+                           ("x-ufed.source", f(m, "Source"))])
 
     def other(self, m: dict) -> dict:
         roles = {n: "x-ufed." + re.sub(r"[^a-z0-9_.-]", "_", n.lower())
@@ -447,5 +639,7 @@ class Mapper:
         elif m["type"] == "Location":
             rec = self.location(m)
             yield rec if rec else self.other(m)
+        elif m["type"] in CORE_MODELS:
+            yield getattr(self, CORE_MODELS[m["type"]])(m)
         else:
             yield self.other(m)

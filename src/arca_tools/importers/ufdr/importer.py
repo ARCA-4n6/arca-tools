@@ -242,6 +242,7 @@ def _import(src, read_from, source_notes, t0, ufdr, out, schemas, files, validat
         mapper = Mapper(resolve, describe)
         counts = {}
         demoted: dict[str, int] = {}
+        demoted_models: dict[str, int] = {}   # "<UFED model type>: <reason>" -> count
         table.db.execute("CREATE TABLE seen (locator TEXT PRIMARY KEY)")
         prov = {"x-ufed.read_from": read_from}
 
@@ -251,7 +252,11 @@ def _import(src, read_from, source_notes, t0, ufdr, out, schemas, files, validat
             if table.db.execute("INSERT OR IGNORE INTO seen VALUES (?)", (rec["locator"],)).rowcount == 0:
                 stats["duplicates_skipped"] += 1
                 return
+            intended = rec["type"]
             rec = checked(rec, demoted)
+            if rec["type"] != intended:   # counted per UFED model type and reason for the log
+                key = f"{rec['attrs'].get('x-ufed.model_type')}: {rec['attrs']['x-arca-tools.not_mapped_because']}"
+                demoted_models[key] = demoted_models.get(key, 0) + 1
             w.add_record(rec, prov)
             counts[rec["type"]] = counts.get(rec["type"], 0) + 1
         media_stats: dict[str, int] = {}        # media records per media_kind
@@ -304,8 +309,9 @@ def _import(src, read_from, source_notes, t0, ufdr, out, schemas, files, validat
             stats["db"] = {"unknown_codes": len(src.unknown_codes), "db_only_values": dict(src.db_only),
                            "tables_not_read": dict(src.not_read),
                            "messages_without_chat_row": src.counts.get("messages without chat row", 0)}
-        for reason, n in sorted(demoted.items()):
-            w.log("warning", f"{n} record(s) kept as other: {reason}")
+        for key, n in sorted(demoted_models.items()):
+            model_type, reason = key.split(": ", 1)
+            w.log("warning", f"{n} {model_type} record(s) kept as other: {reason}")
         for reason, n in sorted(mapper.missing.items()):
             w.log("info", f"{n} missing file(s) listed, reason {reason}")
         for kind_, n in sorted(media_no_content.items()):
@@ -320,7 +326,7 @@ def _import(src, read_from, source_notes, t0, ufdr, out, schemas, files, validat
         t_commit = time.time()
     stats.update(device=device_id, extractions=len(src.extractions))
     stats.update(records=w.n_records, rejected=w.n_rejected, files_stored=w.n_files, mapped_by_type=counts,
-                 kept_as_other=demoted, missing_files=mapper.missing, report_version=src.project.get("reportVersion"))
+                 kept_as_other=demoted_models, missing_files=mapper.missing, report_version=src.project.get("reportVersion"))
     stats["commit_s"] = round(time.time() - t_commit, 1)
     stats["total_s"] = round(time.time() - t0, 1)
     return stats
