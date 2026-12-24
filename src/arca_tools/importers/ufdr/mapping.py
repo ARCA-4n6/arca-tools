@@ -24,8 +24,9 @@ call
   documented in the sources checked, so it is not mapped to `start`.
 - direction: Direction Incoming/Outgoing, else unknown. duration_s from Duration ([d.]hh:mm:ss[.f]).
 - parties: Parties by Role (From -> from, To -> to, else participant), is_self = IsPhoneOwner.
-- media: VideoCall True -> video, False -> audio, else null. status: Type Missed/Rejected/Blocked -> same,
-  else null (Type kept as x-ufed.call_type).
+- media: VideoCall True -> video, False -> audio, else null. status from the field Status (real report.xml 8.5;
+  older synthetic files: Type): Missed/Rejected/Blocked -> same, Established -> answered, Unknown -> unknown,
+  else null (kept as x-ufed.call_status and x-ufed.call_type).
 contact
 - name = Name; Entries (PhoneNumber, EMailAddress, UserID, WebAddress) -> parties with role contact;
   times TimeCreated -> created, TimeModified -> modified, TimeContacted -> last_contacted.
@@ -40,6 +41,16 @@ message kind: text if Body, else media if an attachment is stored, else location
 (shared location), else media if an attachment is missing, else contact if it has SharedContacts. Incomplete items keep their type (spec 5.2):
 a message without text, a call without TimeStamp or party, a contact without name, a location without time.
 Attachments whose content is not in the UFDR go into missing_files (see Mapper.attachments).
+
+media (tagged files)
+- One record per tagged file with content whose UFED class (metadata item Tags) is Image, Video, Audio or
+  Document, also if the file is an attachment as well. media_kind from the class; files = the file, role self.
+- times: EXIFCaptureTime -> captured, Capture Timestamp -> x-ufed.capture_timestamp; text in another notation than
+  ISO 8601 with offset is kept as stored (x-ufed.text, no UTC). File system times stay in files.jsonl.
+- width/height = Width/Height, else EXIF pixel dimensions; camera_make/model = EXIFCameraMaker/Model, else Camera
+  Vendor/Model; latitude/longitude = Associated Location Latitude/Longitude; deleted from the deleted attribute.
+- Every other metadata item of the file entry as x-ufed.meta.<name in lowercase>.
+Files of other classes (databases, applications, text, ...) and tagged files without content get no record.
 
 Timestamps: encoding iso8601, raw = the text as stored, utc computed here from the offset in the text
 (spec 6.3 says the host computes it; this importer plays both roles).
@@ -57,7 +68,11 @@ DUR_RE = re.compile(r"^(?:(\d+)\.)?(\d{1,2}):(\d{2}):(\d{2})(?:\.(\d+))?$")
 PHONE_RE = re.compile(r"^\+?[\d\s()./-]{5,}$")
 MSG_STATUS = {"read": "read", "sent": "sent", "delivered": "delivered", "failed": "failed", "pending": "pending",
               "draft": "draft"}
-CALL_STATUS = {"missed": "missed", "rejected": "rejected", "blocked": "blocked"}
+# UFED call Status (real report.xml 8.5: Voicemail, Missed, Established, Rejected, Unknown,
+# NotEstablishedUnknownReason). Established = the connection was set up -> answered. Voicemail and
+# NotEstablishedUnknownReason have no ARCA status; they stay in x-ufed.call_status.
+CALL_STATUS = {"missed": "missed", "rejected": "rejected", "blocked": "blocked", "established": "answered",
+               "unknown": "unknown"}
 ENTRY_TYPES = {"PhoneNumber", "EMailAddress", "UserID", "WebAddress"}
 
 
@@ -130,6 +145,49 @@ def locator(m: dict) -> str:
 
 def timed_fields(m: dict, roles: dict[str, str]) -> list[dict]:
     return [tstamp(role, f(m, name)) for name, role in roles.items() if f(m, name)]
+
+
+# Media records (tagged files). The UFED class of a file is the metadata item 'Tags' of its <file> entry (checked on
+# a real report.xml, reportVersion 8.5: values Image, Video, Audio, Document, Text, Database, Application,
+# Configuration, Archives, Exchange, Uncategorized). Only the four media classes give a record.
+MEDIA_TAGS = {"image": "image", "video": "video", "audio": "audio", "document": "document"}
+# Times stated by the media's metadata (EXIF as read by UFED); file system times stay in files.jsonl.
+MEDIA_TIMES = {"EXIFCaptureTime": "captured", "Capture Timestamp": "x-ufed.capture_timestamp"}
+# Items already in files.jsonl or file system details; not repeated in the media record's attrs.
+MEDIA_SKIP_ITEMS = {"Local Path", "MD5", "SHA256", "Tags", "Width", "Height", "EXIFCameraMaker", "EXIFCameraModel",
+                    "Camera Vendor", "Camera Model", "Associated Location Latitude", "Associated Location Longitude"}
+
+
+def media_kind(fd: dict) -> str | None:
+    """ARCA media_kind from the UFED class in 'Tags' (several classes may be listed, comma-separated)."""
+    for tag in (fd["items"].get("Tags") or "").split(","):
+        kind = MEDIA_TAGS.get(tag.strip().lower())
+        if kind:
+            return kind
+    return None
+
+
+def tstamp_text(role: str, text: str) -> dict:
+    """ISO 8601 with offset -> as tstamp; any other notation is kept as stored, without UTC (format not stated)."""
+    if TZ_RE.search(text) and utc(text):
+        return tstamp(role, text)
+    return {"role": role, "raw": text, "encoding": "x-ufed.text", "utc": None, "tz_assumed": None, "precision": None,
+            "source_note": "notation not stated by UFED; kept as stored"}
+
+
+def as_int(v) -> int | None:
+    try:
+        n = int(str(v).strip())
+    except (TypeError, ValueError):
+        return None
+    return n if n >= 0 else None
+
+
+def as_float(v) -> float | None:
+    try:
+        return float(str(v).strip().replace(",", "."))
+    except (TypeError, ValueError):
+        return None
 
 
 class Mapper:
@@ -239,12 +297,14 @@ class Mapper:
             if dur[5]:
                 duration += float("0." + dur[5])
         video = boolean(f(m, "VideoCall"))
+        call_status = f(m, "Status") or f(m, "Type")
         attrs = {"direction": direction, "duration_s": duration,
                  "service": f(m, "Source").lower() if f(m, "Source") else None,
-                 "status": CALL_STATUS.get((f(m, "Type") or "").lower()),
+                 "status": CALL_STATUS.get((call_status or "").lower()),
                  "media": {True: "video", False: "audio"}.get(video), "deleted": deleted(m),
                  "source_artifact": "UFED Call", **ufed_common(m)}
-        for k, v in (("x-ufed.call_type", f(m, "Type")), ("x-ufed.direction", f(m, "Direction")),
+        for k, v in (("x-ufed.call_type", f(m, "Type")), ("x-ufed.call_status", f(m, "Status")),
+                     ("x-ufed.direction", f(m, "Direction")),
                      ("x-ufed.duration", f(m, "Duration")), ("x-ufed.source", f(m, "Source"))):
             if v is not None:
                 attrs[k] = v
@@ -294,6 +354,38 @@ class Mapper:
         if missing:
             rec["missing_files"] = missing
         return rec
+
+    def media(self, fd: dict, sha: str) -> dict | None:
+        """media record for a tagged file with content whose UFED class (see MEDIA_TAGS) is a media class, else
+        None. fd is the reader's file dict (attrs, times, items)."""
+        kind = media_kind(fd)
+        if kind is None:
+            return None
+        a, items = fd["attrs"], fd["items"]
+        times = [tstamp_text(role, items[name]) for name, role in MEDIA_TIMES.items() if items.get(name)]
+        attrs = {"media_kind": kind, "mime": None,
+                 "width": as_int(items.get("Width") or items.get("ExifEnumPixelXDimension")),
+                 "height": as_int(items.get("Height") or items.get("ExifEnumPixelYDimension")),
+                 "camera_make": items.get("EXIFCameraMaker") or items.get("Camera Vendor"),
+                 "camera_model": items.get("EXIFCameraModel") or items.get("Camera Model"),
+                 "deleted": {"deleted": True, "intact": False}.get((a.get("deleted") or "").lower()),
+                 "source_artifact": "UFED tagged file"}
+        lat, lon = as_float(items.get("Associated Location Latitude")), as_float(items.get("Associated Location Longitude"))
+        if lat is not None and lon is not None and -90 <= lat <= 90 and -180 <= lon <= 180:
+            attrs.update(latitude=lat, longitude=lon)
+        for k, v in (("x-ufed.file_id", a.get("id")), ("x-ufed.extraction_id", a.get("extractionId")),
+                     ("x-ufed.tags", items.get("Tags")), ("x-ufed.image_format", a.get("imageFormat")),
+                     ("x-ufed.embedded", a.get("embedded")), ("x-ufed.deleted", a.get("deleted")),
+                     ("x-ufed.decoded_application", a.get("decodedApplication"))):
+            if v is not None:
+                attrs[k] = v
+        for name, value in items.items():   # the rest of the file entry's metadata, as stored
+            if value is None or name in MEDIA_SKIP_ITEMS or name in MEDIA_TIMES:
+                continue
+            attrs.setdefault("x-ufed.meta." + re.sub(r"[^a-z0-9_.-]", "_", name.lower()), value)
+        return {"type": "media", "locator": f"report.xml;file={a.get('id')}", "times": times, "parties": [],
+                "text": None, "files": [{"sha256": sha, "role": "self"}],
+                "attrs": {k: v for k, v in attrs.items() if v is not None or k in ("media_kind", "mime")}, "raw": fd}
 
     def records(self, kind: str, m: dict, ctx: dict | None):
         """Yield records for one reader event."""

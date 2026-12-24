@@ -129,11 +129,21 @@ The UFDR rules and their reasons are in the docstring of `src/arca_tools/importe
   received time. Direction comes from `IsPhoneOwner` of the `From` party, or `FromIsOwner`, otherwise `unknown`.
   Deleted comes from `deleted_state`. Attachments link to the tagged file through `file_id`.
 - Calls and locations: `TimeStamp` gets the role `x-ufed.timestamp`, not `start` or `recorded`, because the
-  sources checked do not document its meaning.
+  sources checked do not document its meaning. The call status comes from the field `Status` (Missed, Rejected,
+  Established → answered; Voicemail and other values stay in `x-ufed.call_status`).
 - Chats become one `other` record each (participants, times); their messages become `message` records.
 - Every model is kept complete in `raw`. Values as stored are kept as `x-ufed.*`.
 - Tagged files are stored byte-identical under their SHA-256, with original path, file system times, deleted
   flag and MD5 as reported.
+- Tagged files whose UFED class (metadata item `Tags`) is Image, Video, Audio or Document get a `media` record:
+  capture time, dimensions, camera and location as read by UFED, every other metadata item as `x-ufed.meta.*`.
+  Other files (databases, applications, text, ...) get no record.
+
+Checked on a real UFDR (reportVersion 8.5, 2026-12-24): element order below `<project>` (no `Device Info`
+metadata section; the device info comes from `DbData/database.db`), `caseInformation` field names, `extractionId`
+on models and files, value lists of the mapped fields, the file class in `Tags`. `DbData/database.db` holds the
+same models with the same ids and counts, and more (file system tree, OCR, document text, tables for examiner tags,
+translations and transcripts); it is not read for models yet.
 
 ## LAVA export
 

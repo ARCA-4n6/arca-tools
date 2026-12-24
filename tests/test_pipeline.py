@@ -43,7 +43,8 @@ def test_import_valid(arca_spec, ufdr, tmp_path, workers, validate_at_commit, in
     stats = import_ufdr(ufdr, out, arca_spec / "schemas" / "0.1", validate=validate_at_commit, index=index,
                         workers=workers, progress=lambda m: None)
     assert stats["rejected"] == 0
-    assert stats["records"] == 18 + 3 + 3 + 3 + 3   # messages, chats (other), calls, contacts, locations
+    assert stats["records"] == 18 + 3 + 3 + 3 + 3 + 4   # messages, chats (other), calls, contacts, locations, media
+    assert stats["media_records"] == {"image": 4}       # the attachment images are tagged images as well
     assert (out / "index.sqlite").is_file() == index
     report = validate(out, full=True, schema_root=arca_spec / "schemas")   # full mode also checks every position
     assert report.valid, report.to_text()
@@ -57,8 +58,14 @@ def test_import_valid(arca_spec, ufdr, tmp_path, workers, validate_at_commit, in
     assert sum(len(r["files"]) for r in msgs) == 4
     deleted = [r for r in msgs if r["attrs"]["deleted"]]
     assert len(deleted) == 3                                           # message 6 of each chat
-    for r in recs:                                                     # every record keeps its model
-        assert r["raw"] and r["provenance"]["locator"].startswith("report.xml;model=")
+    for r in recs:                                                     # every record keeps its model or file entry
+        prefix = "report.xml;file=" if r["type"] == "media" else "report.xml;model="
+        assert r["raw"] and r["provenance"]["locator"].startswith(prefix)
+    calls = [r for r in recs if r["type"] == "call"]                   # status from the field Status
+    assert sorted(r["attrs"]["status"] for r in calls) == ["answered", "answered", "missed"]
+    media = [r for r in recs if r["type"] == "media"]
+    msg_files = {f["sha256"] for r in msgs for f in r["files"]}
+    assert {r["files"][0]["sha256"] for r in media} == msg_files and all(r["files"][0]["role"] == "self" for r in media)
 
 
 def test_ufdr_is_one_device(arca_spec, tmp_path):
@@ -119,7 +126,9 @@ def test_incomplete_items_keep_their_type(arca_spec, tmp_path):
     stats = import_ufdr(src, out, arca_spec / "schemas" / "0.1", progress=lambda m: None)
     assert stats["rejected"] == 0 and stats["kept_as_other"] == {}
     assert stats["missing_files"] == {"not_in_source": 1, "remote_only": 1}
-    assert stats["mapped_by_type"] == {"message": 5, "other": 1, "call": 4, "contact": 4, "location": 4}
+    assert stats["mapped_by_type"] == {"message": 5, "other": 1, "call": 4, "contact": 4, "location": 4, "media": 2}
+    # tagged video and document get media records; the image without content and the database do not
+    assert stats["media_records"] == {"video": 1, "document": 1} and stats["media_without_content"] == {"image": 1}
     report = validate(out, full=True, schema_root=arca_spec / "schemas")
     assert report.valid, report.to_text()
     assert sorted(f.message for f in report.findings if f.code == "record.incomplete") == [
@@ -129,6 +138,16 @@ def test_incomplete_items_keep_their_type(arca_spec, tmp_path):
     msgs = {r["locator"]: r for r in records(out) if r["type"] == "message" and r.get("missing_files")}
     reasons = sorted(m["reason"] for r in msgs.values() for m in r["missing_files"])
     assert reasons == ["not_in_source", "remote_only"]
+    media = {r["attrs"]["media_kind"]: r for r in records(out) if r["type"] == "media"}
+    video = media["video"]
+    assert video["times"][0]["role"] == "captured" and video["times"][0]["utc"] == "2026-02-01T09:00:00Z"
+    assert (video["attrs"]["width"], video["attrs"]["height"]) == (1920, 1080)
+    assert (video["attrs"]["camera_make"], video["attrs"]["camera_model"]) == ("Synthetic", "Cam 1")
+    assert (video["attrs"]["latitude"], video["attrs"]["longitude"]) == (50.1, 8.6)
+    assert video["attrs"]["x-ufed.meta.exifenumorientation"] == "1" and video["attrs"]["x-ufed.tags"] == "Video"
+    assert "x-ufed.meta.local_path" not in video["attrs"] and video["raw"]["attrs"]["id"]
+    doc_time = media["document"]["times"][0]   # other notation: kept as stored, no UTC
+    assert doc_time["role"] == "x-ufed.capture_timestamp" and doc_time["utc"] is None
     tagged = next(m for r in msgs.values() for m in r["missing_files"] if m["reason"] == "not_in_source")
     assert tagged == {"role": "attachment", "reason": "not_in_source", "name": "missing.jpg",
                       "original_path": "/data/media/0/DCIM/missing.jpg", "mime": "image/jpeg"}
@@ -194,7 +213,7 @@ def test_export_lava_and_back(arca_spec, ufdr, tmp_path):
     import_ufdr(ufdr, pkg, arca_spec / "schemas" / "0.1", index=False, progress=lambda m: None)  # no index needed
     lava = tmp_path / "lava"
     stats = export(pkg, lava, progress=lambda m: None)
-    assert stats["rows"] == 30 and stats["media_files"] == 4
+    assert stats["rows"] == 34 and stats["media_files"] == 4
     meta = json.loads((lava / "_lava_data.lava").read_text())
     assert meta["lava_schema_version"] == 2
     conv = [a for arts in meta["artifacts"].values() for a in arts if "data_views" in a]

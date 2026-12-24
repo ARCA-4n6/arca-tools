@@ -12,7 +12,8 @@ the device's evidence_ref (--evidence-ref overrides it); all case fields are kep
 
 The UFDR file is only read. Tagged files with content (a 'Local Path' that exists in the ZIP) are stored
 byte-identical under their SHA-256 with one files.jsonl line each (original path, file system times, deleted
-flag, MD5 as reported). With --files referenced only files that a record refers to are stored.
+flag, MD5 as reported). With --files referenced only files that a record refers to are stored; tagged images,
+videos, audio files and documents always are, because each gets a media record.
 """
 from __future__ import annotations
 
@@ -28,7 +29,7 @@ from pathlib import Path
 
 from arca_tools.writer import PackageWriter, sha256_file
 from arca_tools.importers.common import checked
-from arca_tools.importers.ufdr.mapping import PLUGIN, Mapper, tstamp
+from arca_tools.importers.ufdr.mapping import PLUGIN, Mapper, media_kind, tstamp
 from arca_tools.importers.ufdr.reader import UfdrSource
 
 HOST = {"name": "ufdr-importer (standalone host)", "version": "0.1.0"}
@@ -196,6 +197,8 @@ def import_ufdr(ufdr: Path, out: Path, schemas: Path, files: str = "all", valida
         mapper = Mapper(resolve, describe)
         counts = {}
         demoted: dict[str, int] = {}
+        media_stats: dict[str, int] = {}        # media records per media_kind
+        media_no_content: dict[str, int] = {}   # tagged media files without content (no record possible)
         last = time.time()
         for kind, item, ctx in src.events():
             if kind == "file":
@@ -203,14 +206,23 @@ def import_ufdr(ufdr: Path, out: Path, schemas: Path, files: str = "all", valida
                 local = item["items"].get("Local Path")
                 fid = item["attrs"].get("id")
                 line_json = json.dumps(file_line(item))
+                mkind = media_kind(item)
                 if local and src.has_member(local):
                     table.add(fid, local.replace("\\", "/"), line_json, None)
-                    if files == "all":
+                    sha = None
+                    if files == "all" or mkind:   # a media record refers to its file, so it is always stored
                         table.flush()
-                        store(fid, local, line_json)
+                        sha = store(fid, local, line_json)
+                    if mkind:
+                        rec = checked(mapper.media(item, sha), demoted)
+                        w.add_record(rec)
+                        counts[rec["type"]] = counts.get(rec["type"], 0) + 1
+                        media_stats[mkind] = media_stats.get(mkind, 0) + 1
                 else:   # kept so that an attachment pointing to it can name it in missing_files
                     stats["files_without_content"] += 1
                     table.add(fid, None, line_json, None)
+                    if mkind:
+                        media_no_content[mkind] = media_no_content.get(mkind, 0) + 1
                 continue
             try:
                 recs = list(mapper.records(kind, item, ctx))
@@ -237,6 +249,9 @@ def import_ufdr(ufdr: Path, out: Path, schemas: Path, files: str = "all", valida
             w.log("warning", f"{n} record(s) kept as other: {reason}")
         for reason, n in sorted(mapper.missing.items()):
             w.log("info", f"{n} missing file(s) listed, reason {reason}")
+        for kind_, n in sorted(media_no_content.items()):
+            w.log("info", f"{n} tagged {kind_} file(s) without content: no media record")
+        stats.update(media_records=media_stats, media_without_content=media_no_content)
         for msg in mapper.warnings[:1000]:
             w.log("warning", msg)
         if len(mapper.warnings) > 1000:

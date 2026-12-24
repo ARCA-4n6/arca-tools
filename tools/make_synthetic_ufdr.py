@@ -169,17 +169,22 @@ def main(argv=None) -> int:
     payloads: list[tuple[str, bytes]] = []   # (local path in the ZIP, content)
     file_extraction = ["0"]                  # extractionId written on tagged files
 
-    def tagged(category: str, name: str, device_path: str, data: bytes, when: datetime.datetime) -> tuple[str, str]:
+    def tagged(category: str, name: str, device_path: str, data: bytes, when: datetime.datetime,
+               extra: dict | None = None) -> tuple[str, str]:
+        """A tagged file; its UFED class goes into the metadata item Tags, as in real report.xml files."""
         fid = ids.uuid()
         local = f"files\\{category}\\{name}"
         payloads.append((local.replace("\\", "/"), data))
+        items = {"Local Path": local, "MD5": hashlib.md5(data).hexdigest(), "SHA256": hashlib.sha256(data).hexdigest(),
+                 "Tags": category, **(extra or {})}
         files_xml.append(
             f'<file fs="Data" fsid="{ids.uuid()}" path={quoteattr(device_path)} size="{len(data)}" id="{fid}" '
             f'extractionId="{file_extraction[0]}" deleted="Intact" embedded="false" isrelated="False">'
             f'<accessInfo><timestamp name="CreationTime">{when.isoformat(timespec="milliseconds")}</timestamp>'
             f'<timestamp name="ModifyTime">{when.isoformat(timespec="milliseconds")}</timestamp></accessInfo>'
-            f'<metadata section="File"><item name="Local Path"><![CDATA[{local}]]></item>'
-            f'<item name="MD5"><![CDATA[{hashlib.md5(data).hexdigest()}]]></item></metadata></file>')
+            '<metadata section="File">'
+            + "".join(f'<item name={quoteattr(k)}><![CDATA[{v}]]></item>' for k, v in items.items())
+            + "</metadata></file>")
         return fid, local
 
     with zipfile.ZipFile(a.out, "w", allowZip64=True) as z, tempfile.TemporaryDirectory() as tmp:
@@ -246,7 +251,7 @@ def main(argv=None) -> int:
                 add("Call",
                     f'<model {ids.attrs("Call")}>' + field("Source", "String", "Phone")
                     + field("Direction", "CallDirection", "Outgoing" if out else "Incoming")
-                    + field("Type", "CallType", "Outgoing" if out else ("Missed" if i % 3 == 0 else "Incoming"))
+                    + field("Status", "CallStatus", "Missed" if not out else "Established")
                     + field("TimeStamp", "TimeStamp", when) + field("Duration", "TimeSpan", f"00:{i % 60:02d}:{(7 * i) % 60:02d}")
                     + field("VideoCall", "Boolean", "False")
                     + '<multiModelField name="Parties" type="Party">'
@@ -281,6 +286,14 @@ def main(argv=None) -> int:
                 when = BASE_TIME + datetime.timedelta(days=30)
                 fid, local = tagged("Image", "missing.jpg", "/data/media/0/DCIM/missing.jpg", b"\xff\xd8\xff", when)
                 payloads.pop()   # listed in taggedFiles, content not in the ZIP
+                tagged("Video", "VID_0001.mp4", "/data/media/0/DCIM/Camera/VID_0001.mp4", b"\x00\x00\x00\x18ftypmp42",
+                       when, {"EXIFCaptureTime": "2026-02-01T10:00:00.000+01:00", "Width": "1920", "Height": "1080",
+                              "EXIFCameraMaker": "Synthetic", "EXIFCameraModel": "Cam 1",
+                              "Associated Location Latitude": "50.1", "Associated Location Longitude": "8.6",
+                              "ExifEnumOrientation": "1"})
+                tagged("Document", "report.pdf", "/data/media/0/Download/report.pdf", b"%PDF-1.4 synthetic", when,
+                       {"Capture Timestamp": "01/02/2026 10:00:00"})
+                tagged("Database", "app.db", "/data/data/com.example/databases/app.db", b"SQLite format 3\x00", when)
                 no_content = (f'<model {ids.attrs("Attachment", extra=f" file_id={quoteattr(fid)}")}>'
                               + field("Filename", "String", "missing.jpg")
                               + field("ContentType", "String", "image/jpeg") + "</model>")
