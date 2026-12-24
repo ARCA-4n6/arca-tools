@@ -4,7 +4,13 @@
 Usage: arca-import-ufdr <in.ufdr> <out.arca> --schemas <arca-spec>/schemas/0.1
                                [--files all|referenced] [--validate] [--no-index] [--workers N]
                                [--title TEXT] [--operator NAME] [--device-id ID] [--device-label TEXT]
-                               [--evidence-ref REF]
+                               [--evidence-ref REF] [--source auto|db|xml] [--temp-dir DIR]
+
+Models and files are read from DbData/database.db (newer UFDRs, arca_tools.importers.ufdr.dbreader) or from
+report.xml (older UFDRs, arca_tools.importers.ufdr.reader); both give the same Model dicts and go through the same
+mapping. --source auto (default) takes the database if it is there and readable and falls back to report.xml with
+the reason on the console and in the log; the two are never mixed. Locators are neutral (model=<id>, file=<id>), so a
+record has the same record_id whichever source it was read from; the provenance field x-ufed.read_from names it.
 
 One UFDR is one device (spec 3), even if it holds several extractions (e.g. logical, file system, SIM). Every
 record keeps the extraction it came from as x-ufed.extraction_id. The evidence number of <caseInformation> becomes
@@ -29,7 +35,8 @@ from pathlib import Path
 
 from arca_tools.writer import PackageWriter, sha256_file
 from arca_tools.importers.common import checked
-from arca_tools.importers.ufdr.mapping import PLUGIN, Mapper, media_kind, tstamp
+from arca_tools.importers.ufdr.dbreader import DbSource, DbUnreadable
+from arca_tools.importers.ufdr.mapping import PLUGIN, Mapper, from_db, media_kind, tstamp
 from arca_tools.importers.ufdr.reader import UfdrSource
 
 HOST = {"name": "ufdr-importer (standalone host)", "version": "0.1.0"}
@@ -79,12 +86,13 @@ def file_line(fd: dict) -> dict:
     times = []
     for name, value in fd["times"].items():
         if value:
-            times.append(tstamp(FILE_TIME_ROLES.get(name, "x-ufed." + re.sub(r"[^a-z0-9_.-]", "_", name.lower())), value))
+            times.append(tstamp(FILE_TIME_ROLES.get(name, "x-ufed." + re.sub(r"[^a-z0-9_.-]", "_", name.lower())),
+                                value, from_db(fd)))
     md5 = (items.get("MD5") or "").lower()
     line = {"name": os.path.basename(path or (local or "").replace("\\", "/")) or a.get("id") or "unnamed",
             "original_path": path, "mime": None, "md5": md5 if MD5_RE.match(md5) else None, "times": times,
             "deleted": {"deleted": True, "intact": False}.get((a.get("deleted") or "").lower()),
-            "locator": f"report.xml;file={a.get('id')}"}
+            "locator": f"file={a.get('id')}"}   # neutral: <file id> of report.xml = Nodes.Id of database.db
     for k, v in (("x-ufed.fs", a.get("fs")), ("x-ufed.file_id", a.get("id")), ("x-ufed.local_path", local),
                  ("x-ufed.deleted", a.get("deleted")), ("x-ufed.embedded", a.get("embedded"))):
         if v is not None:
@@ -120,12 +128,45 @@ def plan_device(extractions: dict, entries: list, device_id: str, label: str | N
             "identifiers": ids or None}
 
 
+class SourceError(Exception):
+    """Neither report.xml nor database.db can be read."""
+
+
+def open_source(ufdr: Path, source: str = "auto", temp_dir=None, progress=print):
+    """(source object, 'database.db' or 'report.xml', notes). auto: the database if it is there and readable,
+    otherwise report.xml, with the reason shown and logged. The two are never mixed for the models."""
+    notes: list[tuple[str, str]] = []
+    if source in ("auto", "db"):
+        try:
+            return DbSource(ufdr, temp_dir, header_from_xml=True), "database.db", notes
+        except (DbUnreadable, OSError, KeyError, ValueError) as e:
+            if source == "db":
+                raise SourceError(f"database.db cannot be read: {e}") from e
+            msg = f"database.db not used ({e}); reading report.xml instead"
+            progress(msg)
+            notes.append(("warning", msg))
+    try:
+        return UfdrSource(ufdr), "report.xml", notes
+    except (ValueError, KeyError, OSError) as e:
+        raise SourceError(f"neither database.db nor report.xml can be read: {e}") from e
+
+
 def import_ufdr(ufdr: Path, out: Path, schemas: Path, files: str = "all", validate: bool = False, index: bool = True,
                 title: str | None = None, operator: str | None = None,
                 device_id: str = "dev-01", device_label: str | None = None, workers: int = 0, progress=print,
-                evidence_ref: str | None = None) -> dict:
+                evidence_ref: str | None = None, source: str = "auto", temp_dir=None) -> dict:
     t0 = time.time()
-    src = UfdrSource(ufdr)
+    src, read_from, source_notes = open_source(ufdr, source, temp_dir, progress)
+    try:
+        return _import(src, read_from, source_notes, t0, ufdr, out, schemas, files, validate, index, title, operator,
+                       device_id, device_label, workers, progress, evidence_ref, temp_dir)
+    finally:
+        if isinstance(src, DbSource):
+            src.close()
+
+
+def _import(src, read_from, source_notes, t0, ufdr, out, schemas, files, validate, index, title, operator,
+            device_id, device_label, workers, progress, evidence_ref, temp_dir) -> dict:
     size = ufdr.stat().st_size
     progress(f"hashing input ({size / 1e9:.2f} GB)")
     ufdr_sha = sha256_file(ufdr)
@@ -144,13 +185,17 @@ def import_ufdr(ufdr: Path, out: Path, schemas: Path, files: str = "all", valida
         key = re.sub(r"[^a-z0-9_]+", "_", name.strip().lower()).strip("_")
         if key:
             device["x-ufed.case." + key] = value
-    stats = {"hash_s": round(t_hash, 1), "files_tagged": 0, "files_without_content": 0, "deferred": 0}
-    with tempfile.TemporaryDirectory(prefix="ufdr-") as tmp, PackageWriter(
+    stats = {"read_from": read_from, "hash_s": round(t_hash, 1), "files_tagged": 0, "files_without_content": 0,
+             "deferred": 0, "duplicates_skipped": 0}
+    with tempfile.TemporaryDirectory(prefix="ufdr-", dir=temp_dir) as tmp, PackageWriter(
             out, schemas, title=title or f"UFDR import {ufdr.name}", plugin=PLUGIN,
             tool={"name": "Cellebrite UFDR", "version": src.project.get("reportVersion")}, host=HOST,
             inputs=[{"name": ufdr.name, "size": size, "sha256": ufdr_sha, "md5": None, "sha1": None}],
             devices=[device], operator=operator, validate=validate, index=index,
             workers=workers) as w:
+        w.log("info", f"models and files read from {read_from}")
+        for level, msg in source_notes:
+            w.log(level, msg)
         w.log("info", f"device info from {dev_source}: {len(entries)} entries")
         w.log("info", f"{len(src.extractions)} extraction(s), one device {device_id}; extraction ids stay in "
                       "x-ufed.extraction_id")
@@ -181,7 +226,7 @@ def import_ufdr(ufdr: Path, out: Path, schemas: Path, files: str = "all", valida
             if local_path and src.has_member(local_path):   # attachment content that is not a tagged file
                 fid = "attachment:" + local_path
                 line = {"name": os.path.basename(local_path.replace("\\", "/")), "original_path": None,
-                        "locator": f"report.xml;local_path={local_path}", "x-ufed.local_path": local_path}
+                        "locator": f"local_path={local_path}", "x-ufed.local_path": local_path}
                 table.add(fid, local_path.replace("\\", "/"), json.dumps(line), None)
                 return store(fid, local_path, json.dumps(line))
             return None
@@ -197,6 +242,18 @@ def import_ufdr(ufdr: Path, out: Path, schemas: Path, files: str = "all", valida
         mapper = Mapper(resolve, describe)
         counts = {}
         demoted: dict[str, int] = {}
+        table.db.execute("CREATE TABLE seen (locator TEXT PRIMARY KEY)")
+        prov = {"x-ufed.read_from": read_from}
+
+        def emit(rec):
+            """Write one record; a model listed twice (report.xml lists chat messages in the chat and at top level,
+            sauce.py) gives one record, because both have the same locator and so the same record id."""
+            if table.db.execute("INSERT OR IGNORE INTO seen VALUES (?)", (rec["locator"],)).rowcount == 0:
+                stats["duplicates_skipped"] += 1
+                return
+            rec = checked(rec, demoted)
+            w.add_record(rec, prov)
+            counts[rec["type"]] = counts.get(rec["type"], 0) + 1
         media_stats: dict[str, int] = {}        # media records per media_kind
         media_no_content: dict[str, int] = {}   # tagged media files without content (no record possible)
         last = time.time()
@@ -214,9 +271,7 @@ def import_ufdr(ufdr: Path, out: Path, schemas: Path, files: str = "all", valida
                         table.flush()
                         sha = store(fid, local, line_json)
                     if mkind:
-                        rec = checked(mapper.media(item, sha), demoted)
-                        w.add_record(rec)
-                        counts[rec["type"]] = counts.get(rec["type"], 0) + 1
+                        emit(mapper.media(item, sha))
                         media_stats[mkind] = media_stats.get(mkind, 0) + 1
                 else:   # kept so that an attachment pointing to it can name it in missing_files
                     stats["files_without_content"] += 1
@@ -231,9 +286,7 @@ def import_ufdr(ufdr: Path, out: Path, schemas: Path, files: str = "all", valida
                 deferred.write(json.dumps([kind, item, ctx and {"attrs": ctx["attrs"], "fields": ctx["fields"]}]) + "\n")
                 continue
             for rec in recs:
-                rec = checked(rec, demoted)
-                w.add_record(rec)
-                counts[rec["type"]] = counts.get(rec["type"], 0) + 1
+                emit(rec)
             if time.time() - last > 10:
                 last = time.time()
                 progress(f"{w.n_records} records, {w.n_files} files, {w.n_rejected} rejected")
@@ -242,9 +295,15 @@ def import_ufdr(ufdr: Path, out: Path, schemas: Path, files: str = "all", valida
             for line in fh:
                 kind, item, ctx = json.loads(line)
                 for rec in mapper.records(kind, item, ctx):
-                    rec = checked(rec, demoted)
-                    w.add_record(rec)
-                    counts[rec["type"]] = counts.get(rec["type"], 0) + 1
+                    emit(rec)
+        if stats["duplicates_skipped"]:
+            w.log("info", f"{stats['duplicates_skipped']} model(s) listed more than once: one record each")
+        if isinstance(src, DbSource):
+            for level, msg in src.summary_notes():
+                w.log(level, msg)
+            stats["db"] = {"unknown_codes": len(src.unknown_codes), "db_only_values": dict(src.db_only),
+                           "tables_not_read": dict(src.not_read),
+                           "messages_without_chat_row": src.counts.get("messages without chat row", 0)}
         for reason, n in sorted(demoted.items()):
             w.log("warning", f"{n} record(s) kept as other: {reason}")
         for reason, n in sorted(mapper.missing.items()):
@@ -285,11 +344,20 @@ def main(argv=None) -> int:
     ap.add_argument("--device-id", default="dev-01")
     ap.add_argument("--device-label")
     ap.add_argument("--evidence-ref", help="exhibit number of the device; default: 'Evidence number' of the UFDR")
+    ap.add_argument("--source", choices=["auto", "db", "xml"], default="auto",
+                    help="where models and files are read from: DbData/database.db (db), report.xml (xml), or the "
+                         "database if it is there and readable, else report.xml (auto, default)")
+    ap.add_argument("--temp-dir", type=Path,
+                    help="folder for temporary files (the database copy holds evidence; it is deleted afterwards)")
     a = ap.parse_args(argv)
-    stats = import_ufdr(a.ufdr, a.out, a.schemas, a.files, a.validate, not a.no_index, a.title,
-                        a.operator, a.device_id, a.device_label,
-                        a.workers if a.workers is not None else (max(0, (os.cpu_count() or 1) - 1) if a.validate else 0),
-                        evidence_ref=a.evidence_ref)
+    try:
+        stats = import_ufdr(a.ufdr, a.out, a.schemas, a.files, a.validate, not a.no_index, a.title,
+                            a.operator, a.device_id, a.device_label,
+                            a.workers if a.workers is not None else (max(0, (os.cpu_count() or 1) - 1) if a.validate else 0),
+                            evidence_ref=a.evidence_ref, source=a.source, temp_dir=a.temp_dir)
+    except SourceError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
     print(json.dumps(stats, indent=2))
     return 0
 

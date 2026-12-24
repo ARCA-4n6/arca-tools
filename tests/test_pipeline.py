@@ -43,7 +43,7 @@ def test_import_valid(arca_spec, ufdr, tmp_path, workers, validate_at_commit, in
     stats = import_ufdr(ufdr, out, arca_spec / "schemas" / "0.1", validate=validate_at_commit, index=index,
                         workers=workers, progress=lambda m: None)
     assert stats["rejected"] == 0
-    assert stats["records"] == 18 + 3 + 3 + 3 + 3 + 4   # messages, chats (other), calls, contacts, locations, media
+    assert stats["records"] == 18 + 3 + 3 + 3 + 3 + 4 + 2   # messages, chats, calls, contacts, locations, media, device info entries
     assert stats["media_records"] == {"image": 4}       # the attachment images are tagged images as well
     assert (out / "index.sqlite").is_file() == index
     report = validate(out, full=True, schema_root=arca_spec / "schemas")   # full mode also checks every position
@@ -59,7 +59,7 @@ def test_import_valid(arca_spec, ufdr, tmp_path, workers, validate_at_commit, in
     deleted = [r for r in msgs if r["attrs"]["deleted"]]
     assert len(deleted) == 3                                           # message 6 of each chat
     for r in recs:                                                     # every record keeps its model or file entry
-        prefix = "report.xml;file=" if r["type"] == "media" else "report.xml;model="
+        prefix = "file=" if r["type"] == "media" else "model="
         assert r["raw"] and r["provenance"]["locator"].startswith(prefix)
     calls = [r for r in recs if r["type"] == "call"]                   # status from the field Status
     assert sorted(r["attrs"]["status"] for r in calls) == ["answered", "answered", "missed"]
@@ -126,7 +126,7 @@ def test_incomplete_items_keep_their_type(arca_spec, tmp_path):
     stats = import_ufdr(src, out, arca_spec / "schemas" / "0.1", progress=lambda m: None)
     assert stats["rejected"] == 0 and stats["kept_as_other"] == {}
     assert stats["missing_files"] == {"not_in_source": 1, "remote_only": 1}
-    assert stats["mapped_by_type"] == {"message": 5, "other": 1, "call": 4, "contact": 4, "location": 4, "media": 2}
+    assert stats["mapped_by_type"] == {"message": 5, "other": 3, "call": 4, "contact": 4, "location": 4, "media": 2}
     # tagged video and document get media records; the image without content and the database do not
     assert stats["media_records"] == {"video": 1, "document": 1} and stats["media_without_content"] == {"image": 1}
     report = validate(out, full=True, schema_root=arca_spec / "schemas")
@@ -148,6 +148,7 @@ def test_incomplete_items_keep_their_type(arca_spec, tmp_path):
     assert "x-ufed.meta.local_path" not in video["attrs"] and video["raw"]["attrs"]["id"]
     doc_time = media["document"]["times"][0]   # other notation: kept as stored, no UTC
     assert doc_time["role"] == "x-ufed.capture_timestamp" and doc_time["utc"] is None
+    assert doc_time["tz_assumed"] == "unknown"
     tagged = next(m for r in msgs.values() for m in r["missing_files"] if m["reason"] == "not_in_source")
     assert tagged == {"role": "attachment", "reason": "not_in_source", "name": "missing.jpg",
                       "original_path": "/data/media/0/DCIM/missing.jpg", "mime": "image/jpeg"}
@@ -213,7 +214,7 @@ def test_export_lava_and_back(arca_spec, ufdr, tmp_path):
     import_ufdr(ufdr, pkg, arca_spec / "schemas" / "0.1", index=False, progress=lambda m: None)  # no index needed
     lava = tmp_path / "lava"
     stats = export(pkg, lava, progress=lambda m: None)
-    assert stats["rows"] == 34 and stats["media_files"] == 4
+    assert stats["rows"] == 36 and stats["media_files"] == 4
     meta = json.loads((lava / "_lava_data.lava").read_text())
     assert meta["lava_schema_version"] == 2
     conv = [a for arts in meta["artifacts"].values() for a in arts if "data_views" in a]
@@ -232,20 +233,38 @@ def test_export_lava_and_back(arca_spec, ufdr, tmp_path):
 
 
 def test_device_info_from_pg_dump(tmp_path):
-    import shutil
-    if not (shutil.which("initdb") or list(Path("/usr/lib/postgresql").glob("*/bin/initdb"))):
-        pytest.skip("PostgreSQL server binaries needed to build the synthetic dump")
+    """report.xml without a Device Info section (as a real UFDR 8.5): the entries come from database.db."""
     from arca_tools.importers.ufdr.reader import UfdrSource
     p = tmp_path / "db.ufdr"
-    make_ufdr(p, "--device-db")
-    entries, source = UfdrSource(p).device_info()
-    assert ("Model", "Synthetic phone", "0") in entries and "DeviceInfoEntries" in source
+    make_ufdr(p)
+    src = UfdrSource(p)
+    assert src.xml_device_info == []
+    entries, source = src.device_info()
+    assert ("IMEI", "000000000000000", "0") in entries and "DeviceInfoEntries" in source
 
 
 def test_pgdump_copy_unescape():
     from arca_tools.importers.ufdr.pgdump import copy_value
     assert copy_value("\\N") is None
     assert copy_value("a\\tb\\\\c\\nd") == "a\tb\\c\nd"
+    assert copy_value("\\101\\x42\\q") == "ABq"   # octal, hex, any other character stands for itself
+
+
+def test_pgdump_writer_against_reader(tmp_path):
+    """The test-only dump writer produces what the reader (checked against real dumps) reads back."""
+    import io
+    sys.path.insert(0, str(ROOT / "tools"))
+    import pgdump_writer
+    from arca_tools.importers.ufdr.pgdump import PgDump
+    data = pgdump_writer.dumps("device_x", [("T", [("Id", "uuid"), ("Name", "text"), ("At", "timestamp without time zone")],
+                                             [("1", "a\tb\\c\nd", "2026-01-01 00:00:00.5"), ("2", None, None)])])
+    d = PgDump(io.BytesIO(data))
+    (t,) = d.tables()
+    assert t["types"] == {"Id": "uuid", "Name": "text", "At": "timestamp without time zone"}
+    assert list(d.rows(t)) == [{"Id": "1", "Name": "a\tb\\c\nd", "At": "2026-01-01 00:00:00.5"},
+                               {"Id": "2", "Name": None, "At": None}]
+    with pytest.raises(ValueError):
+        PgDump(io.BytesIO(pgdump_writer.dumps("device_x", [], compression="zstd")))
 
 
 def test_canon_matches_jcs():

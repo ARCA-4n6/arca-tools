@@ -25,8 +25,13 @@ call
 - direction: Direction Incoming/Outgoing, else unknown. duration_s from Duration ([d.]hh:mm:ss[.f]).
 - parties: Parties by Role (From -> from, To -> to, else participant), is_self = IsPhoneOwner.
 - media: VideoCall True -> video, False -> audio, else null. status from the field Status (real report.xml 8.5;
-  older synthetic files: Type): Missed/Rejected/Blocked -> same, Established -> answered, Unknown -> unknown,
-  else null (kept as x-ufed.call_status and x-ufed.call_type).
+  older files: Type): Missed/Rejected/Blocked -> same, Established -> answered, every other word (Voicemail,
+  Unknown, NotEstablishedUnknownReason, ...) -> unknown, no field -> null (kept as x-ufed.call_status and
+  x-ufed.call_type).
+
+deleted (all types) from the model attribute deleted_state: Deleted -> true, Intact -> false; Unknown, Trash
+and every other value -> null. Trash (an item in the app's trash) is not counted as deleted; the value stays in
+x-ufed.deleted_state.
 contact
 - name = Name; Entries (PhoneNumber, EMailAddress, UserID, WebAddress) -> parties with role contact;
   times TimeCreated -> created, TimeModified -> modified, TimeContacted -> last_contacted.
@@ -45,8 +50,10 @@ Attachments whose content is not in the UFDR go into missing_files (see Mapper.a
 media (tagged files)
 - One record per tagged file with content whose UFED class (metadata item Tags) is Image, Video, Audio or
   Document, also if the file is an attachment as well. media_kind from the class; files = the file, role self.
-- times: EXIFCaptureTime -> captured, Capture Timestamp -> x-ufed.capture_timestamp; text in another notation than
-  ISO 8601 with offset is kept as stored (x-ufed.text, no UTC). File system times stay in files.jsonl.
+- times: EXIFCaptureTime -> captured, Capture Timestamp -> x-ufed.capture_timestamp. Only ISO 8601 with an offset
+  gets a utc value. A time without zone (database.db keeps the EXIF local time; report.xml sometimes gives the
+  same moment in UTC) is a local time of unknown zone: raw kept, utc empty, tz_assumed unknown. File system times
+  stay in files.jsonl.
 - width/height = Width/Height, else EXIF pixel dimensions; camera_make/model = EXIFCameraMaker/Model, else Camera
   Vendor/Model; latitude/longitude = Associated Location Latitude/Longitude; deleted from the deleted attribute.
 - Every other metadata item of the file entry as x-ufed.meta.<name in lowercase>.
@@ -62,33 +69,45 @@ import re
 
 from arca_tools.importers.common import missing_file
 
-PLUGIN = {"name": "ufdr-importer", "version": "0.1.0"}
+# 0.2.0: neutral locators model=<id> / file=<id> for both sources (record ids changed, spec 6.2)
+PLUGIN = {"name": "ufdr-importer", "version": "0.2.0"}
 TZ_RE = re.compile(r"(Z|[+-]\d{2}:\d{2})$")
 DUR_RE = re.compile(r"^(?:(\d+)\.)?(\d{1,2}):(\d{2}):(\d{2})(?:\.(\d+))?$")
 PHONE_RE = re.compile(r"^\+?[\d\s()./-]{5,}$")
 MSG_STATUS = {"read": "read", "sent": "sent", "delivered": "delivered", "failed": "failed", "pending": "pending",
               "draft": "draft"}
 # UFED call Status (real report.xml 8.5: Voicemail, Missed, Established, Rejected, Unknown,
-# NotEstablishedUnknownReason). Established = the connection was set up -> answered. Voicemail and
-# NotEstablishedUnknownReason have no ARCA status; they stay in x-ufed.call_status.
-CALL_STATUS = {"missed": "missed", "rejected": "rejected", "blocked": "blocked", "established": "answered",
-               "unknown": "unknown"}
-ENTRY_TYPES = {"PhoneNumber", "EMailAddress", "UserID", "WebAddress"}
+# NotEstablishedUnknownReason). Established = the connection was set up -> answered. Every other word
+# (Voicemail, NotEstablishedUnknownReason, ...) -> unknown, never missed; no field -> null. The word stays in
+# x-ufed.call_status.
+CALL_STATUS = {"missed": "missed", "rejected": "rejected", "blocked": "blocked", "established": "answered"}
+# Contact entry model types (real report.xml 8.5: EmailAddress; EMailAddress as in UFEDLib is accepted too)
+ENTRY_TYPES = {"PhoneNumber", "EmailAddress", "EMailAddress", "UserID", "WebAddress"}
+ENTRY_KINDS = {"PhoneNumber": "phone", "EmailAddress": "email", "EMailAddress": "email", "UserID": "user_id"}
 
 
-def utc(text: str | None) -> str | None:
-    if not text or not TZ_RE.search(text):
+def utc(text: str | None, assume_utc: bool = False) -> str | None:
+    """UTC of an ISO 8601 text; a text without offset only with assume_utc (database values are UTC)."""
+    if not text or not (TZ_RE.search(text) or assume_utc):
         return None
     try:
-        dt = datetime.datetime.fromisoformat(text.replace("Z", "+00:00"))
+        dt = datetime.datetime.fromisoformat(text.strip().replace(" ", "T", 1).replace("Z", "+00:00"))
     except ValueError:
         return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=datetime.timezone.utc)
     dt = dt.astimezone(datetime.timezone.utc)
     frac = f".{dt.microsecond // 1000:03d}" if dt.microsecond else ""
     return dt.strftime("%Y-%m-%dT%H:%M:%S") + frac + "Z"
 
 
-def tstamp(role: str, text: str) -> dict:
+def tstamp(role: str, text: str, assume_utc: bool = False) -> dict:
+    """Timestamp object. report.xml: ISO 8601 with offset. database.db (assume_utc): 'YYYY-MM-DD HH:MM:SS[.f]',
+    timestamp without time zone in UTC (sauce.py, crush ufdr.py; same moments as report.xml, checked by id);
+    PostgreSQL drops trailing zeros of the fraction, so the precision is not stated."""
+    if assume_utc and not TZ_RE.search(text):
+        return {"role": role, "raw": text, "encoding": "iso8601", "utc": utc(text, True), "tz_assumed": "UTC",
+                "precision": None, "source_note": "database.db timestamp without time zone, UTC"}
     frac = re.search(r"\.(\d+)", text.split("T")[-1]) if "T" in text else None
     precision = "s" if not frac else ("ms" if len(frac[1]) <= 3 else "us")
     return {"role": role, "raw": text, "encoding": "iso8601", "utc": utc(text),
@@ -137,14 +156,21 @@ def ufed_common(m: dict) -> dict:
 
 
 def locator(m: dict) -> str:
+    """Neutral locator, the same whether the model was read from report.xml or database.db (same ids, checked on a
+    real UFDR), so that a record has the same record_id either way."""
     a = m["attrs"]
     if a.get("id"):
-        return f"report.xml;model={a['id']}"
-    return f"report.xml;model_type={m['type']};source_index={a.get('source_index')}"
+        return f"model={a['id']}"
+    return f"model_type={m['type']};source_index={a.get('source_index')}"
+
+
+def from_db(m: dict | None) -> bool:
+    """The model (or file entry) was read from database.db: its times are UTC without offset."""
+    return bool(m) and "db" in m
 
 
 def timed_fields(m: dict, roles: dict[str, str]) -> list[dict]:
-    return [tstamp(role, f(m, name)) for name, role in roles.items() if f(m, name)]
+    return [tstamp(role, f(m, name), from_db(m)) for name, role in roles.items() if f(m, name)]
 
 
 # Media records (tagged files). The UFED class of a file is the metadata item 'Tags' of its <file> entry (checked on
@@ -168,11 +194,15 @@ def media_kind(fd: dict) -> str | None:
 
 
 def tstamp_text(role: str, text: str) -> dict:
-    """ISO 8601 with offset -> as tstamp; any other notation is kept as stored, without UTC (format not stated)."""
+    """Time from media metadata. ISO 8601 with offset -> as tstamp (utc computed). Without a zone (database.db
+    NodesMetaData holds the EXIF local time, e.g. 'DD.MM.YYYY hh:mm:ss'; report.xml has such texts too) the value is
+    a local time of unknown zone: raw kept, utc left empty, tz_assumed 'unknown'. Never assumed to be UTC."""
     if TZ_RE.search(text) and utc(text):
         return tstamp(role, text)
-    return {"role": role, "raw": text, "encoding": "x-ufed.text", "utc": None, "tz_assumed": None, "precision": None,
-            "source_note": "notation not stated by UFED; kept as stored"}
+    iso = re.fullmatch(r"\d{4}-\d\d-\d\d[T ]\d\d:\d\d(:\d\d(\.\d+)?)?", text.strip())
+    return {"role": role, "raw": text, "encoding": "iso8601" if iso else "x-ufed.text", "utc": None,
+            "tz_assumed": "unknown", "precision": None,
+            "source_note": "local time without zone; not converted to UTC"}
 
 
 def as_int(v) -> int | None:
@@ -300,7 +330,7 @@ class Mapper:
         call_status = f(m, "Status") or f(m, "Type")
         attrs = {"direction": direction, "duration_s": duration,
                  "service": f(m, "Source").lower() if f(m, "Source") else None,
-                 "status": CALL_STATUS.get((call_status or "").lower()),
+                 "status": CALL_STATUS.get(call_status.lower(), "unknown") if call_status else None,
                  "media": {True: "video", False: "audio"}.get(video), "deleted": deleted(m),
                  "source_artifact": "UFED Call", **ufed_common(m)}
         for k, v in (("x-ufed.call_type", f(m, "Type")), ("x-ufed.call_status", f(m, "Status")),
@@ -317,7 +347,7 @@ class Mapper:
             v = f(e, "Value")
             if not v or e["type"] not in ENTRY_TYPES:
                 continue
-            kind = {"PhoneNumber": "phone", "EMailAddress": "email", "UserID": "user_id"}.get(e["type"], "other")
+            kind = ENTRY_KINDS.get(e["type"], "other")
             parties.append({"role": "contact", "kind": kind, "value": v, "value_norm": norm(kind, v),
                             "display_name": f(m, "Name"), "is_self": None})
         attrs = {"name": f(m, "Name"), "account": f(m, "Account"), "deleted": deleted(m),
@@ -383,12 +413,23 @@ class Mapper:
             if value is None or name in MEDIA_SKIP_ITEMS or name in MEDIA_TIMES:
                 continue
             attrs.setdefault("x-ufed.meta." + re.sub(r"[^a-z0-9_.-]", "_", name.lower()), value)
-        return {"type": "media", "locator": f"report.xml;file={a.get('id')}", "times": times, "parties": [],
+        return {"type": "media", "locator": f"file={a.get('id')}", "times": times, "parties": [],
                 "text": None, "files": [{"sha256": sha, "role": "self"}],
                 "attrs": {k: v for k, v in attrs.items() if v is not None or k in ("media_kind", "mime")}, "raw": fd}
 
     def records(self, kind: str, m: dict, ctx: dict | None):
-        """Yield records for one reader event."""
+        """Yield records for one reader event. Models in related_models (report.xml <RelatedModels>) become
+        records of their own; the parent keeps only their ids (related_model_ids), because database.db has them
+        as rows of their own without a link to the parent."""
+        related = m.get("related_models") or []
+        if related:   # m itself stays unchanged: a deferred model is mapped again later
+            m = {**{k: v for k, v in m.items() if k != "related_models"},
+                 "related_model_ids": [r["attrs"].get("id") for r in related]}
+        yield from self._records(kind, m, ctx)
+        for r in related:
+            yield from self.records("model", r, None)
+
+    def _records(self, kind: str, m: dict, ctx: dict | None):
         if kind == "message":
             yield self.message(m, ctx)
         elif m["type"] == "InstantMessage":

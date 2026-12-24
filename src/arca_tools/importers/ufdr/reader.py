@@ -20,7 +20,11 @@ github.com/sepinf-inc/IPED UfedXmlReader.java):
 The Model dict is a lossless, generic view of one <model> element:
     {"type", "attrs": {...xml attributes...}, "fields": {name: text|None}, "field_types": {name: type},
      "value_attrs": {name: {...}}, "multi_fields": {name: [text]}, "models": {name: Model|None},
-     "multi_models": {name: [Model]}, "jump_targets": [{"id", "ismodel"}], "other": [{"tag", ...}]}
+     "multi_models": {name: [Model]}, "jump_targets": [{"id", "ismodel"}], "other": [{"tag", ...}],
+     "related_models": [Model]}
+Models in <RelatedModels> (seen in a real report.xml 8.5 below Contact, Location, UserAccount, DeviceConnectivity,
+Cookie, InstalledApplication and others) are complete models of their own; the importer turns each into its own
+record, as the database has them as rows of their own.
 """
 from __future__ import annotations
 
@@ -42,8 +46,10 @@ def local(tag: str) -> str:
 
 
 def _text(el) -> str | None:
-    t = (el.text or "").strip()
-    return t if t else None
+    """Text of an element as stored; None if empty or only whitespace. Not stripped: leading and trailing
+    whitespace of a message body is content (database.db keeps it; compared on a real UFDR)."""
+    t = el.text or ""
+    return t if t.strip() else None
 
 
 def to_model(el) -> dict:
@@ -69,6 +75,8 @@ def to_model(el) -> dict:
             m["multi_models"].setdefault(name, []).extend(to_model(x) for x in child if local(x.tag) == "model")
         elif tag == "jumptargets":
             m["jump_targets"].extend({"id": _text(t), "ismodel": t.get("ismodel")} for t in child)
+        elif tag == "RelatedModels":   # complete models related to this one (e.g. an app's system account)
+            m.setdefault("related_models", []).extend(to_model(x) for x in child if local(x.tag) == "model")
         else:
             m["other"].append({"tag": tag, "attrs": dict(child.attrib), "text": _text(child),
                                "children": [{"tag": local(x.tag), "attrs": dict(x.attrib), "text": _text(x)}
@@ -205,9 +213,10 @@ class UfdrSource:
 
         With one extraction and reportVersion >= 8.5: DbData/database.db, read with the built-in pg_dump reader
         (no PostgreSQL tools needed). With several extractions: the report.xml Device Info items, because they
-        name their extraction; how the database's device schemas map to extractions is not verified."""
+        name their extraction; if report.xml has none (a real UFDR 8.5 had no such section), all entries of the
+        database, without extraction. It stays one device per UFDR."""
         xml = (self.xml_device_info, "report.xml metadata section 'Device Info'")
-        if "DbData/database.db" not in self.names or len(self.extractions) > 1:
+        if "DbData/database.db" not in self.names or (len(self.extractions) > 1 and self.xml_device_info):
             return xml
         device_id = json.loads(self.zip.read("DbData/database.json")).get("DeviceId")
         schema = f"device_{device_id}"
@@ -215,10 +224,13 @@ class UfdrSource:
             with self.zip.open("DbData/database.db") as src:
                 shutil.copyfileobj(src, tmp, 1 << 20)
             tmp.seek(0)
-            dump = PgDump(tmp)
+            try:
+                dump = PgDump(tmp)
+            except (ValueError, IndexError) as e:   # e.g. zstd/lz4 compressed: report.xml section, if any
+                return self.xml_device_info, f"report.xml metadata section 'Device Info' (database.db: {e})"
             table = next((t for t in dump.tables(schema) if t["name"] == "DeviceInfoEntries"), None)
             if table is None:
                 return self.xml_device_info, f'DbData/database.db has no "{schema}"."DeviceInfoEntries"'
-            only = next(iter(self.extractions), None)
+            only = next(iter(self.extractions), None) if len(self.extractions) == 1 else None
             entries = [(r.get("EntryName") or "", r.get("EntryValue") or "", only) for r in dump.rows(table)]
         return entries, f'DbData/database.db "{schema}"."DeviceInfoEntries"'

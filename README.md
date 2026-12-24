@@ -10,15 +10,17 @@ uses them. All test data is synthetic.
 | --- | --- |
 | `arca_tools/writer.py` | Streaming ARCA package writer, usable by any importer. Adds host fields, optionally validates against the JSON Schemas, writes ZIP64 segments, the optional position index `index.sqlite` and the manifest (with the device in the run entry). Optional validation can run in worker processes. |
 | `arca_tools/canon.py` | RFC 8785 canonical JSON with a fast path. Falls back to the reference implementation of arca-spec wherever plain `json.dumps` could differ. |
-| `arca_tools/importers/ufdr/reader.py` | Streaming, read-only UFDR reader: tagged files, decoded models from `report.xml`, device info from `DbData/database.db`. Memory stays flat, even for chats with millions of messages. |
+| `arca_tools/importers/ufdr/reader.py` | Streaming, read-only UFDR reader for `report.xml` (older UFDRs): tagged files, decoded models, device info. Memory stays flat, even for chats with millions of messages. |
+| `arca_tools/importers/ufdr/dbreader.py` | Read-only UFDR reader for `DbData/database.db` (newer UFDRs): the same events and model dicts as `reader.py`, with the code tables of the database. |
 | `arca_tools/importers/ufdr/pgdump.py` | Reader for pg_dump custom-format archives, standard library only (from `sauce.py` in kalink0/useful_scripts, CC0). Means no `pg_restore` is needed on airgapped systems. |
-| `arca_tools/importers/ufdr/mapping.py` | UFED models → ARCA records. Works only on generic model dicts, so a future database reader can replace the XML reader without changing the mapping. |
+| `arca_tools/importers/ufdr/mapping.py` | UFED models → ARCA records, the same for both readers. |
 | `arca_tools/importers/ufdr/importer.py` | CLI: UFDR → ARCA package. |
 | `arca_tools/importers/lava/mapping.py` | LAVA rows → ARCA records: conversation views → `message`, a documented table for calls, contacts, web history, app usage and locations, everything else → `other`. |
 | `arca_tools/importers/lava/importer.py` | CLI: LAVA folder (output of iLEAPP, ALEAPP and the other LEAPPs) → ARCA package. |
 | `arca_tools/importers/common.py` | Minimum rules shared by the importers (see Mapping). |
 | `arca_tools/exporters/lava.py` | CLI: ARCA package → LAVA folder (`_lava_artifacts.db`, `_lava_data.lava`, `media/`). |
-| `tools/make_synthetic_ufdr.py` | Writes synthetic UFDR files for tests and load measurements. |
+| `tools/make_synthetic_ufdr.py` | Writes synthetic UFDR files for tests and load measurements, with the same content in `report.xml` and `database.db`. |
+| `tools/pgdump_writer.py` | Minimal pg_dump custom-format writer for the synthetic UFDRs (tests need no PostgreSQL). |
 | `tools/make_synthetic_lava.py` | Writes a synthetic LAVA folder with the forms seen in real ALEAPP output. |
 | `tests/` | End-to-end tests (pytest). |
 
@@ -33,7 +35,7 @@ python -m venv .venv && . .venv/bin/activate          # Windows: .venv\Scripts\a
 pip install -r <arca-spec>/requirements.txt <arca-spec>
 pip install -e . -r requirements-dev.txt
 arca-import-ufdr case.ufdr case.arca --schemas <arca-spec>/schemas/0.1 [--validate] [--no-index] [--workers N]
-                 [--files all|referenced]
+                 [--files all|referenced] [--source auto|db|xml] [--temp-dir DIR]
 arca-import-lava <LAVA folder> case.arca --schemas <arca-spec>/schemas/0.1 [--validate] [--no-index]
                  [--files all|referenced] [--device-label TEXT] [--evidence-ref REF]
 arca-validate --full --schemas <arca-spec>/schemas case.arca
@@ -61,7 +63,63 @@ from, operator, time and the SHA-256 of every output file, plus `arca-export-rec
 ids. `--journal-writer WRITER_ID` also appends the receipt as an `export.done` event to the package journal, the
 only part of a package that may change after creation. A case management system can read the receipt as it is.
 
-## Sources checked for the UFDR format (2026-12-21)
+## UFDR: two sources
+
+Newer UFDRs carry the decoded models twice: in `report.xml` and in `DbData/database.db` (a pg_dump archive);
+older ones only in `report.xml`, which may disappear in future versions. `--source auto` (default) reads the
+database if it is there and readable, otherwise `report.xml`; a fallback is shown on the console and in the log
+with its reason (e.g. a zstd or lz4 compressed dump, which the Python standard library cannot read). `--source db`
+or `xml` forces one; the two are never mixed for the models. Both readers give the same model dicts to the same
+mapping. Locators are neutral (`model=<id>`, `file=<id>`): the model and file ids are the same in both sources, so a
+record has the same `record_id` whichever source it came from; `x-ufed.read_from` in the provenance names it.
+Changing to neutral locators changed all record ids once (plugin version 0.2.0).
+
+The database reader copies the tables it needs into a temporary SQLite file (it contains evidence) in the import's
+temporary folder (`--temp-dir`), checks the free space first and deletes the file in every case. Without
+`report.xml` it reads everything from the database; only the case information (`<caseInformation>`) is not in the
+database. What only the database has (columns and tables without a counterpart in `report.xml`, e.g. a message
+direction code, picture text recognition, document text, the timeline) is not mapped for now: it stays in `raw`
+(key `db`) or is not read, and the log lists it with counts. Tables with examiner data (tags, translations,
+transcripts, bookmarks) are not read; if one is not empty, the log says so.
+
+Differences between the two routes, checked on a real UFDR (2026-12-24):
+
+- Files: the database lists every node whose content is in the UFDR (`ReportPaths`), including the same content
+  under further device paths that `report.xml` does not list as tagged files. The database route therefore has more
+  `files.jsonl` lines and media records (no more stored bytes).
+- Media metadata (`NodesMetaData`): capture time as local time without zone (report.xml sometimes gives UTC),
+  coordinates rounded to four decimals. A capture time without zone is never output as UTC: raw kept, `utc`
+  empty, `tz_assumed` `unknown` (on both routes).
+- Times: database values are UTC without offset (`tz_assumed` UTC, precision not stated, because PostgreSQL drops
+  trailing zeros); the moment is the same as in `report.xml`.
+- Models in `<RelatedModels>` (report.xml) become records of their own on both routes; the database has no link to
+  the parent, so only the XML route keeps their ids in the parent's `raw`.
+
+Code tables of the database (numbers → the words of `report.xml`), proved by joining both sources on the id of one
+real UFDR (reportVersion 8.5), except `Passwords.Type` (from sauce.py):
+
+| Column | Codes |
+| --- | --- |
+| `Deleted` (all models) | 0 Unknown, 1 Intact, 2 Deleted, 3 Trash |
+| `DecodingConfidence` | 0 High |
+| `Calls.Direction` | 0 Unknown, 1 Incoming, 2 Outgoing |
+| `Calls.Status` | 0 Unknown, 1 Missed, 2 Established, 5 Voicemail, 6 NotEstablishedUnknownReason, 8 Rejected |
+| `InstantMessages.Type` | 0 AppMessage, 1 Sms, 2 Mms, 4 Rcs |
+| `InstantMessages.Status` | 0 Default, 1 Sent, 3 Read, 4 Unread, 9 Delivered |
+| `InstantMessages.Platform` / `Label` | 0 Unknown, 2 Mobile / 0 Default |
+| `Contacts.Type` | 0 Unknown, 1 Friend, 3 Following, 4 FollowingAndFollower, 5 Spam, 10 PendingRequest, 12 Suggested, 13 Group, 14 ChatParticipant, 16 PhoneBook, 18 AppContact |
+| `Chats.ChatType` | 0 Unknown, 1 OneOnOne, 2 Group |
+| `Locations.Origin` | 0 Unknown |
+| party `Role` (`*_Parties`, `*_From`, ...) | 0 General, 1 To, 2 From |
+| `Passwords.Type` | 0 Default, 1 Key, 2 Secret, 3 Token |
+| `ExtractionInfos.Type` | 3 FileSystem |
+
+An unknown code is never guessed: the field stays empty (so a core field is null), the number stays in `raw` and
+the log lists the code with its count. Records are assigned to their extraction by `SourceExtraction` →
+`ExtractionInfos.Index` (= the extraction id of `report.xml`). Only UFDRs with one extraction were checked; several
+extractions and several device schemas in one database are untested on real data.
+
+## Sources checked for the UFDR format (2026-12-21, database 2026-12-24)
 
 - UFEDLib, github.com/SEilers/UFEDLib, commit df2b125: `report.xml` structure, namespace, model and field
   names, and from reportVersion 8.5 the database `DbData/database.db` (pg_dump custom format),
@@ -73,6 +131,11 @@ only part of a package that may change after creation. A case management system 
   `ModelLabels` and `SourceExtraction`, the file system tree is in the `Nodes` table.
 - Decoded models are in both `report.xml` and the database (examiner information, 2026-12-21). Whether
   `report.xml` will stay is not known.
+- sauce.py (commit c7b346f, CC0) and crush `crush/core/ufdr.py` (commit 7cadb0d, Apache-2.0): child tables before
+  or after their parent, NUL written as `~!!~`, timestamps without time zone in UTC, `Nodes.Type` (1 folder, 2 file,
+  10 derived item), compressed dumps, chat messages listed twice in `report.xml`.
+- A real UFDR (reportVersion 8.5, one extraction), both sources joined by id (2026-12-24): ids, counts, codes,
+  times, party and child tables, `Nodes` = tagged files, `ReportPaths` = `Local Path`.
 
 Assumptions in the synthetic generator: the wrapper elements `<accessInfo>`, `<metadata section="File">` and
 `<sourceExtractions>`, value enumerations such as `Direction`, and stored versus deflated ZIP entries. The
@@ -127,10 +190,13 @@ The UFDR rules and their reasons are in the docstring of `src/arca_tools/importe
 
 - Messages: `TimeStamp` gets the role `message`, because the model does not say whether it is the sent or
   received time. Direction comes from `IsPhoneOwner` of the `From` party, or `FromIsOwner`, otherwise `unknown`.
-  Deleted comes from `deleted_state`. Attachments link to the tagged file through `file_id`.
+  Deleted comes from `deleted_state` (Deleted → true, Intact → false; Unknown and Trash → null, the value stays in
+  `x-ufed.deleted_state`). Attachments link to the tagged file through `file_id`.
 - Calls and locations: `TimeStamp` gets the role `x-ufed.timestamp`, not `start` or `recorded`, because the
   sources checked do not document its meaning. The call status comes from the field `Status` (Missed, Rejected,
-  Established → answered; Voicemail and other values stay in `x-ufed.call_status`).
+  Established → answered; every other word, e.g. Voicemail, → `unknown`, never `missed`; no field → null; the word
+  stays in `x-ufed.call_status`).
+- Contact entries of type PhoneNumber, EmailAddress, UserID and WebAddress become parties.
 - Chats become one `other` record each (participants, times); their messages become `message` records.
 - Every model is kept complete in `raw`. Values as stored are kept as `x-ufed.*`.
 - Tagged files are stored byte-identical under their SHA-256, with original path, file system times, deleted
@@ -143,7 +209,7 @@ Checked on a real UFDR (reportVersion 8.5, 2026-12-24): element order below `<pr
 metadata section; the device info comes from `DbData/database.db`), `caseInformation` field names, `extractionId`
 on models and files, value lists of the mapped fields, the file class in `Tags`. `DbData/database.db` holds the
 same models with the same ids and counts, and more (file system tree, OCR, document text, tables for examiner tags,
-translations and transcripts); it is not read for models yet.
+translations and transcripts); see "UFDR: two sources".
 
 ## LAVA export
 

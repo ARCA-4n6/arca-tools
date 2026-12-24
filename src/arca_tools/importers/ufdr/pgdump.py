@@ -8,6 +8,7 @@ Supports archive versions 1.12 to 1.16, uncompressed or gzip-compressed data, an
 """
 from __future__ import annotations
 
+import re
 import zlib
 
 
@@ -90,8 +91,14 @@ class PgDump:
         for e in self.entries:
             key = (e["namespace"], e["tag"])
             if e["desc"] == "TABLE" and key in data and (namespace is None or e["namespace"] == namespace):
-                cols = [line.strip().split('"')[1] for line in e["defn"].splitlines() if line.strip().startswith('"')]
-                out.append({"name": e["tag"], "namespace": e["namespace"], "columns": cols,
+                cols, types = [], {}
+                for line in e["defn"].splitlines():
+                    line = line.strip()
+                    if line.startswith('"'):
+                        name, _, rest = line[1:].partition('"')
+                        cols.append(name)
+                        types[name] = re.sub(r"\s+NOT NULL.*|\s+DEFAULT.*|,$", "", rest.strip()).strip()
+                out.append({"name": e["tag"], "namespace": e["namespace"], "columns": cols, "types": types,
                             "dump_id": data[key]["dump_id"], "offset": data[key]["offset"]})
         return sorted(out, key=lambda t: t["offset"])
 
@@ -128,19 +135,22 @@ class PgDump:
             yield dict(zip(table["columns"], (copy_value(v) for v in vals)))
 
 
+_COPY_ESC = re.compile(r"\\(?:([0-7]{1,3})|x([0-9A-Fa-f]{1,2})|(.))", re.S)
+_COPY_CHR = {"b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t", "v": "\v"}
+
+
 def copy_value(v: str):
+    """One COPY text value: \\N is NULL; backslash escapes resolved (\\b \\f \\n \\r \\t \\v, octal \\ooo, hex \\xhh,
+    any other character stands for itself), as PostgreSQL's COPY text format defines them."""
     if v == "\\N":
         return None
     if "\\" not in v:
         return v
-    out, i = [], 0
-    esc = {"b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t", "v": "\v", "\\": "\\"}
-    while i < len(v):
-        c = v[i]
-        if c == "\\" and i + 1 < len(v):
-            out.append(esc.get(v[i + 1], v[i + 1]))
-            i += 2
-        else:
-            out.append(c)
-            i += 1
-    return "".join(out)
+
+    def sub(m):
+        if m.group(1):
+            return chr(int(m.group(1), 8) & 0xFF)
+        if m.group(2):
+            return chr(int(m.group(2), 16))
+        return _COPY_CHR.get(m.group(3), m.group(3))
+    return _COPY_ESC.sub(sub, v)

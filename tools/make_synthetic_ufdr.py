@@ -1,31 +1,32 @@
 # SPDX-License-Identifier: Apache-2.0
 """Write a synthetic Cellebrite UFDR file for tests and load measurements. All content is invented.
 
-Usage: python make_synthetic_ufdr.py <out.ufdr> [--chats N] [--messages-per-chat N] [--attachment-every N] [--incomplete]
+Usage: python make_synthetic_ufdr.py <out.ufdr> [--chats N] [--messages-per-chat N] [--attachment-every N]
                                      [--calls N] [--contacts N] [--locations N] [--filler-files N]
-                                     [--filler-size BYTES] [--device-db] [--seed N]
+                                     [--filler-size BYTES] [--incomplete] [--sim] [--sd] [--case] [--no-device-info]
+                                     [--unassigned] [--no-db] [--db-compression zstd] [--db-extras]
+                                     [--xml-duplicate] [--all-call-statuses] [--xml-device-info] [--seed N]
 
-Only structure that is documented in public parsers is used (checked 2026-12-21):
-- UFEDLib (github.com/SEilers/UFEDLib, commit df2b125): report.xml at the ZIP root, namespace
-  http://pa.cellebrite.com/report/2.0, <project reportVersion=...>, models at depth 3
-  (project/decodedData/modelType/model), <field>/<modelField>/<multiModelField>, field names of Chat,
-  InstantMessage, Party, Attachment, Call, Contact, ContactEntry (types UserID, PhoneNumber, EMailAddress,
-  WebAddress), Location, Coordinate. From reportVersion 8.5 the device info is in DbData/database.db, a
-  pg_dump custom-format archive, schema "device_<DeviceId>" (DeviceId from DbData/database.json),
-  table "DeviceInfoEntries" with columns EntryName and EntryValue.
-- IPED (github.com/sepinf-inc/IPED, UfedXmlReader.java and the test file ufed-model-chat.xml):
-  <taggedFiles><file fs= path= size= id= deleted=...>, <timestamp name="CreationTime|ModifyTime|AccessTime">,
-  <item name="Local Path">files\\<Category>\\<name></item>, <item name="MD5">, attachment models carrying
-  file_id= and the field attachment_extracted_path, model attributes deleted_state, decoding_confidence,
-  source_index, extractionId; <value type="TimeStamp" format="TimeStampKnown" formattedTimestamp=...>.
+The same content is written twice, as in real UFDRs of reportVersion 8.5: into report.xml and into
+DbData/database.db (pg_dump custom format, written by tools/pgdump_writer.py, no PostgreSQL needed), with the same
+ids. Like the real file checked on 2026-12-24, report.xml has no 'Device Info' metadata section (the device info is
+only in the database) and calls carry Status, not Type. --no-db writes report.xml only (older UFDRs).
 
-Assumptions (not documented in those sources, kept small on purpose):
-- Element names wrapping file metadata (<accessInfo>, <metadata section="File">) and <sourceExtractions>.
-- Content values (enumerations such as Direction "Incoming"/"Outgoing", ChatType) are plausible examples.
-- File entries in the ZIP are stored (method 0), report.xml is deflated.
-- The real DbData database has many more tables; only DeviceInfoEntries is written here.
+Structure used: UFEDLib (github.com/SEilers/UFEDLib, commit df2b125) and IPED (UfedXmlReader.java) for report.xml;
+for database.db the tables, columns, codes and links found in a real UFDR (see arca_tools.importers.ufdr.dbreader).
+Only the tables and columns the reader needs are written. Child tables are written before their parents.
 
-Phone numbers use the unassigned +999 prefix.
+Test cases (on request):
+--db-extras: what only the database has or says differently: a NUL character (~!!~) in a column report.xml does
+  not have, a call status code the reader does not know (report.xml: a word it does not know), a node with the same
+  content as a tagged file under another path (database only), a chat message whose chat row is missing in the
+  database, an attachment whose node does not exist, an image whose capture time report.xml gives in UTC and the
+  database as EXIF local time without zone.
+--xml-duplicate: one chat message is listed in report.xml a second time at top level (as sauce.py describes).
+--db-compression zstd: the dump announces zstd compression, which the standard library cannot read (fallback).
+--all-call-statuses: one call per known call status word plus one unknown word.
+
+Phone numbers use the unassigned +999 prefix, addresses example.invalid.
 """
 from __future__ import annotations
 
@@ -33,11 +34,9 @@ import argparse
 import datetime
 import hashlib
 import json
-import os
 import random
-import shutil
 import struct
-import subprocess
+import sys
 import tempfile
 import uuid
 import zipfile
@@ -45,18 +44,40 @@ import zlib
 from pathlib import Path
 from xml.sax.saxutils import quoteattr
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import pgdump_writer  # noqa: E402
+
 NS = "http://pa.cellebrite.com/report/2.0"
 REPORT_VERSION = "8.5.0.0"
 BASE_TIME = datetime.datetime(2026, 3, 1, 8, 0, 0, tzinfo=datetime.timezone.utc)
 APPS = ["WhatsApp", "Signal", "Telegram"]
 WORDS = ("synthetic test message lorem ipsum meeting tomorrow station coffee train ticket photo call later "
          "address parcel weekend dinner").split()
+# report.xml words -> database codes (the reverse of the code tables in arca_tools.importers.ufdr.dbreader)
+CODE = {"Deleted": {"Unknown": "0", "Intact": "1", "Deleted": "2", "Trash": "3"},
+        "CallDirection": {"Unknown": "0", "Incoming": "1", "Outgoing": "2"},
+        "CallStatus": {"Unknown": "0", "Missed": "1", "Established": "2", "Voicemail": "5",
+                       "NotEstablishedUnknownReason": "6", "Rejected": "8", "SomethingNew": "7"},
+        "MessageStatus": {"Default": "0", "Sent": "1", "Read": "3", "Unread": "4", "Delivered": "9"},
+        "InstantMessageType": {"AppMessage": "0", "Sms": "1", "Mms": "2", "Rcs": "4"},
+        "ChatType": {"Unknown": "0", "OneOnOne": "1", "Group": "2"},
+        "PartyRole": {"General": "0", "To": "1", "From": "2"}}
+SQL = {"TimeStamp": "timestamp without time zone", "Boolean": "boolean", "TimeSpan": "interval",
+       "CallDirection": "integer", "CallStatus": "integer", "MessageStatus": "integer",
+       "InstantMessageType": "integer", "ChatType": "integer", "PartyRole": "integer"}
+NULL_UUID = "00000000-0000-0000-0000-000000000000"
 
 
 def ts(dt: datetime.datetime) -> str:
     ms = dt.strftime("%Y-%m-%dT%H:%M:%S.") + f"{dt.microsecond // 1000:03d}+00:00"
     return (f'<value type="TimeStamp" format="TimeStampKnown" formattedTimestamp="{dt.strftime("%Y-%m-%dT%H:%M:%S")}'
             f'+00:00">{ms}</value>')
+
+
+def db_ts(dt: datetime.datetime) -> str:
+    """As PostgreSQL writes a timestamp without time zone: UTC, trailing zeros of the fraction dropped."""
+    s = dt.astimezone(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    return s + (f".{dt.microsecond:06d}".rstrip("0") if dt.microsecond else "")
 
 
 def field(name: str, ftype: str, value) -> str:
@@ -67,20 +88,76 @@ def field(name: str, ftype: str, value) -> str:
     return f'<field name="{name}" type="{ftype}"><value type="{ftype}"><![CDATA[{value}]]></value></field>'
 
 
-class Ids:
-    def __init__(self, rnd: random.Random):
-        self.rnd = rnd
+class Db:
+    """Rows of the synthetic database.db, table by table, with column types."""
+
+    def __init__(self):
+        self.tables: dict[str, dict] = {}
+
+    def add(self, table: str, row: dict, types: dict | None = None) -> None:
+        t = self.tables.setdefault(table, {"columns": {}, "rows": []})
+        for c, v in row.items():
+            t["columns"].setdefault(c, (types or {}).get(c, "uuid" if c == "Id" or c.endswith(("DtoId", "Id"))
+                                                         and c not in ("ChatId",) else "text"))
+        t["rows"].append(row)
+
+    def dump(self, schema: str, order: list[str]) -> list:
+        out = []
+        for name in sorted(self.tables, key=lambda n: (order.index(n) if n in order else len(order), n)):
+            t = self.tables[name]
+            cols = list(t["columns"].items())
+            out.append((name, cols, [tuple(r.get(c) for c, _ in cols) for r in t["rows"]]))
+        return out
+
+
+class Gen:
+    def __init__(self, rnd: random.Random, db: Db):
+        self.rnd, self.db = rnd, db
         self.source_index = 1000
         self.extraction: str | None = "0"   # extractionId written on models; None leaves it out
+        self.ext_uuid: dict[str, str] = {}
 
     def uuid(self) -> str:
         return str(uuid.UUID(int=self.rnd.getrandbits(128), version=4))
 
-    def attrs(self, mtype: str, deleted: str = "Intact", extra: str = "") -> str:
+    def model(self, table: str | None, mtype: str, fields: list, deleted: str = "Intact", children: str = "",
+              db_extra: dict | None = None, mid: str | None = None, model_table: bool = True) -> tuple[str, str]:
+        """(xml, id) of one model; with a table, also its database row. fields: [(name, type, value), ...]."""
         self.source_index += 1
-        return (f'type="{mtype}" id="{self.uuid()}" deleted_state="{deleted}" decoding_confidence="High" '
-                f'isrelated="False" source_index="{self.source_index}"'
-                + (f' extractionId="{self.extraction}"' if self.extraction is not None else "") + extra)
+        mid = mid or self.uuid()
+        attrs = (f'type="{mtype}" id="{mid}" deleted_state="{deleted}" decoding_confidence="High" '
+                 f'isrelated="False" source_index="{self.source_index}"'
+                 + (f' extractionId="{self.extraction}"' if self.extraction is not None else ""))
+        xml = f"<model {attrs}>" + "".join(field(*x) for x in fields) + children + "</model>"
+        if table:
+            row, types = {"Id": mid}, {}
+            for name, ftype, value in fields:
+                col = "ChatId" if (table == "Chats" and name == "Id") else name
+                if value is None or value == "":
+                    row[col] = None
+                elif ftype == "TimeStamp":
+                    row[col] = db_ts(value)
+                elif ftype == "Boolean":
+                    row[col] = {"True": "t", "False": "f"}[value]
+                elif ftype in CODE:
+                    row[col] = CODE[ftype].get(value, value)
+                else:
+                    row[col] = value
+                types[col] = SQL.get(ftype, "text")
+            if model_table:
+                ext = self.ext_uuid.get(self.extraction or "0")
+                row.update(Deleted=CODE["Deleted"][deleted], DecodingConfidence="0", SourceExtraction=ext,
+                           SourceIndex=str(self.source_index))
+                types.update(Deleted="smallint", DecodingConfidence="integer", SourceIndex="bigint")
+            row.update(db_extra or {})
+            self.db.add(table, row, types)
+        return xml, mid
+
+    def party(self, table: str, parent: str, identifier: str, name: str | None, role: str | None, owner: bool) -> str:
+        fields = [("Identifier", "String", identifier)] + ([("Role", "PartyRole", role)] if role else []) + \
+                 [("Name", "String", name), ("IsPhoneOwner", "Boolean", "True" if owner else "False")]
+        xml, _ = self.model(table, "Party", fields, "Unknown", db_extra={"ReferenceId": parent}, model_table=False)
+        return xml
 
 
 def png(payload: bytes) -> bytes:
@@ -90,48 +167,6 @@ def png(payload: bytes) -> bytes:
     raw = b"\x00\x00\x00\x00"
     return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
             + chunk(b"tEXt", b"Comment\x00" + payload) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
-
-
-def party(ids: Ids, identifier: str, name: str | None, role: str | None, owner: bool) -> str:
-    return (f'<model {ids.attrs("Party", "Unknown")}>' + field("Identifier", "String", identifier)
-            + (field("Role", "PartyRole", role) if role else "") + field("Name", "String", name)
-            + field("IsPhoneOwner", "Boolean", "True" if owner else "False") + "</model>")
-
-
-def device_db(device_id: str, entries: list[tuple[str, str]], work: Path) -> bytes:
-    """pg_dump custom-format archive of schema device_<id> with table DeviceInfoEntries (needs initdb, pg_ctl)."""
-    pgbin = next((p for p in sorted(Path("/usr/lib/postgresql").glob("*/bin"), reverse=True)), None)
-    initdb = shutil.which("initdb") or (str(pgbin / "initdb") if pgbin else None)
-    pg_ctl = shutil.which("pg_ctl") or (str(pgbin / "pg_ctl") if pgbin else None)
-    if not initdb or not pg_ctl:
-        raise SystemExit("--device-db needs PostgreSQL server binaries (initdb, pg_ctl)")
-    data, sock = work / "pgdata", work / "sock"
-    sock.mkdir()
-    run_as = [] if os.geteuid() != 0 else ["runuser", "-u", "postgres", "--"]
-    if run_as:
-        shutil.chown(work, "postgres")
-        shutil.chown(sock, "postgres")
-    subprocess.run(run_as + [initdb, "-D", str(data), "-A", "trust", "-U", "postgres"], check=True, capture_output=True)
-    # The server inherits stdout/stderr of pg_ctl, so they go to a log file and not to a pipe we would wait on.
-    subprocess.run(run_as + [pg_ctl, "-D", str(data), "-l", str(work / "pg.log"), "-o",
-                             f"-k {sock} -c listen_addresses=''", "-w", "start"],
-                   check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    try:
-        schema = f"device_{device_id}"
-        rows = "".join(f"{i}\t{n}\t{v}\n" for i, (n, v) in enumerate(entries, 1))
-        sql = (f'CREATE SCHEMA "{schema}";\nCREATE TABLE "{schema}"."DeviceInfoEntries" '
-               f'("Id" integer PRIMARY KEY, "EntryName" text, "EntryValue" text);\n'
-               f'COPY "{schema}"."DeviceInfoEntries" ("Id", "EntryName", "EntryValue") FROM stdin;\n{rows}\\.\n')
-        subprocess.run(run_as + ["psql", "-h", str(sock), "-U", "postgres", "-q", "-v", "ON_ERROR_STOP=1"],
-                       input=sql.encode(), check=True, capture_output=True)
-        # Written to a file (not a pipe), so the archive's table of contents carries the data offsets.
-        subprocess.run(run_as + ["pg_dump", "-h", str(sock), "-U", "postgres", "-Fc", "-f", str(work / "db.dump"),
-                                 "postgres"], check=True, capture_output=True)
-        dump = (work / "db.dump").read_bytes()
-    finally:
-        subprocess.run(run_as + [pg_ctl, "-D", str(data), "-m", "fast", "-w", "stop"],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    return dump
 
 
 def main(argv=None) -> int:
@@ -145,13 +180,21 @@ def main(argv=None) -> int:
     ap.add_argument("--locations", type=int, default=3)
     ap.add_argument("--filler-files", type=int, default=2, help="tagged files that no model references")
     ap.add_argument("--filler-size", type=int, default=2048)
-    ap.add_argument("--device-db", action="store_true", help="write DbData/database.db with pg_dump (test machines only)")
+    ap.add_argument("--device-db", action="store_true", help="accepted for compatibility; the database is written "
+                                                             "by default now")
+    ap.add_argument("--no-db", action="store_true", help="write report.xml only, no DbData (older UFDRs)")
+    ap.add_argument("--db-compression", choices=["zstd"], help="announce a compression the reader cannot read")
+    ap.add_argument("--db-extras", action="store_true", help="content that only the database has (see above)")
+    ap.add_argument("--xml-duplicate", action="store_true", help="list one chat message twice in report.xml")
+    ap.add_argument("--all-call-statuses", action="store_true", help="one call per call status word")
+    ap.add_argument("--xml-device-info", action="store_true", help="also write the 'Device Info' metadata section "
+                                                                    "into report.xml (older reports)")
     ap.add_argument("--sim", action="store_true",
                     help="add a second extraction (SIM card, extractionId 1) that holds the contacts")
     ap.add_argument("--sd", action="store_true",
                     help="add a third extraction (memory card, extractionId 2, no Device Info) holding the filler files")
     ap.add_argument("--case", action="store_true", help="write <caseInformation> with case and evidence number")
-    ap.add_argument("--no-device-info", action="store_true", help="write no Device Info section (e.g. a memory card)")
+    ap.add_argument("--no-device-info", action="store_true", help="write no Device Info (e.g. a memory card)")
     ap.add_argument("--unassigned", action="store_true", help="write the last contact without extractionId")
     ap.add_argument("--incomplete", action="store_true",
                     help="also write incomplete items as seen in real UFDRs: messages without body whose attachment "
@@ -162,214 +205,303 @@ def main(argv=None) -> int:
     if a.out.exists():
         raise SystemExit(f"{a.out} exists")
     rnd = random.Random(a.seed)
-    ids = Ids(rnd)
-    project_id, device_id = ids.uuid(), ids.uuid()
+    db = Db()
+    g = Gen(rnd, db)
+    project_id, device_id = g.uuid(), g.uuid()
+    extractions = [("0", "Synthetic extraction", "FileSystem", "3", "Synthetic phone")]
+    if a.sim:
+        extractions.append(("1", "SIM", "SIM", "9", "Synthetic SIM card"))
+    if a.sd:
+        extractions.append(("2", "SD Card", "FileSystem", "3", "Synthetic memory card"))
+    for xid, name, _xtype, code, full in extractions:
+        g.ext_uuid[xid] = g.uuid()
+        db.add("ExtractionInfos", {"Id": g.ext_uuid[xid], "Index": xid, "Name": name, "Type": code,
+                                   "DeviceName": full.replace("Synthetic ", "").title(), "FullDeviceName": full},
+               {"Index": "integer", "Type": "integer"})
+    fs_id = g.uuid()
+    db.add("FileSystems", {"Id": fs_id, "Name": "Data"})
     owner = "+999 0000000"
     files_xml: list[str] = []
     payloads: list[tuple[str, bytes]] = []   # (local path in the ZIP, content)
     file_extraction = ["0"]                  # extractionId written on tagged files
 
     def tagged(category: str, name: str, device_path: str, data: bytes, when: datetime.datetime,
-               extra: dict | None = None) -> tuple[str, str]:
-        """A tagged file; its UFED class goes into the metadata item Tags, as in real report.xml files."""
-        fid = ids.uuid()
+               extra: dict | None = None, content: bool = True, db_meta: dict | None = None) -> tuple[str, str]:
+        """A tagged file (report.xml) and its node (database.db); its UFED class is Tags / Nodes.Tag."""
+        fid = g.uuid()
         local = f"files\\{category}\\{name}"
-        payloads.append((local.replace("\\", "/"), data))
+        if content:
+            payloads.append((local.replace("\\", "/"), data))
         items = {"Local Path": local, "MD5": hashlib.md5(data).hexdigest(), "SHA256": hashlib.sha256(data).hexdigest(),
                  "Tags": category, **(extra or {})}
         files_xml.append(
-            f'<file fs="Data" fsid="{ids.uuid()}" path={quoteattr(device_path)} size="{len(data)}" id="{fid}" '
+            f'<file fs="Data" fsid="{fs_id}" path={quoteattr(device_path)} size="{len(data)}" id="{fid}" '
             f'extractionId="{file_extraction[0]}" deleted="Intact" embedded="false" isrelated="False">'
             f'<accessInfo><timestamp name="CreationTime">{when.isoformat(timespec="milliseconds")}</timestamp>'
             f'<timestamp name="ModifyTime">{when.isoformat(timespec="milliseconds")}</timestamp></accessInfo>'
             '<metadata section="File">'
             + "".join(f'<item name={quoteattr(k)}><![CDATA[{v}]]></item>' for k, v in items.items())
             + "</metadata></file>")
+        node(fid, name, device_path, data, category, when, local if content else None, {**(extra or {}),
+                                                                                        **(db_meta or {})})
         return fid, local
 
-    with zipfile.ZipFile(a.out, "w", allowZip64=True) as z, tempfile.TemporaryDirectory() as tmp:
-        # Models go to a temporary file first: taggedFiles precede decodedData, and attachments are created
-        # while the messages are generated.
-        models_path = Path(tmp) / "models.xml"
-        with open(models_path, "w", encoding="utf-8") as mf:
-            class _Type:
-                current = None
-            def add(mtype: str, xml: str) -> None:
-                if _Type.current != mtype:
-                    if _Type.current:
-                        mf.write("</modelType>\n")
-                    mf.write(f'<modelType type="{mtype}">\n')
-                    _Type.current = mtype
-                mf.write(xml + "\n")
-            n_msg = 0
-            for c in range(a.chats):
-                app = APPS[c % len(APPS)]
-                peer = f"+999 {1000000 + c:07d}"
-                start = BASE_TIME + datetime.timedelta(days=c)
-                msgs = []
-                for m in range(a.messages_per_chat):
-                    n_msg += 1
-                    when = start + datetime.timedelta(minutes=7 * m)
-                    out = m % 2 == 1
-                    body = " ".join(rnd.choice(WORDS) for _ in range(rnd.randint(3, 12)))
-                    att = ""
-                    if a.attachment_every and n_msg % a.attachment_every == 0:
-                        name = f"IMG-{when:%Y%m%d}-WA{n_msg:06d}.png"
-                        fid, local = tagged("Image", name, f"/data/media/0/{app}/Media/{name}",
-                                            png(f"synthetic image {n_msg}".encode()), when)
-                        att = (f'<model {ids.attrs("Attachment", extra=f" file_id={quoteattr(fid)}")}>'
-                               + field("Filename", "String", name) + field("ContentType", "String", "image/png")
-                               + field("attachment_extracted_path", "String", local) + "</model>")
-                    msgs.append(
-                        f'<model {ids.attrs("InstantMessage", "Deleted" if m == 5 else "Intact")}>'
-                        + field("Source", "String", app)
-                        + '<modelField name="From" type="Party">'
-                        + party(ids, owner if out else peer, None if out else f"Synthetic Peer {c}", "From", out)
-                        + "</modelField>"
-                        + '<multiModelField name="To" type="Party">'
-                        + party(ids, peer if out else owner, f"Synthetic Peer {c}" if out else None, "To", not out)
-                        + "</multiModelField>"
-                        + field("Body", "String", body) + field("Identifier", "String", ids.uuid().replace("-", "").upper())
-                        + field("TimeStamp", "TimeStamp", when)
-                        + field("DateRead", "TimeStamp", when + datetime.timedelta(minutes=1) if not out else None)
-                        + f'<multiModelField name="Attachments" type="Attachment">{att}</multiModelField>'
-                        + field("Status", "MessageStatus", "Sent" if out else "Read")
-                        + field("Type", "InstantMessageType", "AppMessage")
-                        + field("SourceApplication", "String", app) + "</model>")
-                add("Chat",
-                    f'<model {ids.attrs("Chat")}>' + field("Source", "String", app)
-                    + field("Id", "String", f"{peer.replace(' ', '')}@synthetic.chat") + field("Name", "String", f"Synthetic Peer {c}")
-                    + field("ChatType", "ChatType", "OneOnOne") + field("StartTime", "TimeStamp", start)
-                    + '<multiModelField name="Participants" type="Party">'
-                    + party(ids, peer, f"Synthetic Peer {c}", None, False) + party(ids, owner, None, None, True)
-                    + "</multiModelField>"
-                    + '<multiModelField name="Messages" type="InstantMessage">' + "".join(msgs) + "</multiModelField></model>")
-            for i in range(a.calls):
-                when = BASE_TIME + datetime.timedelta(hours=3 * i)
-                out = i % 2 == 0
-                peer = f"+999 {2000000 + i:07d}"
-                add("Call",
-                    f'<model {ids.attrs("Call")}>' + field("Source", "String", "Phone")
-                    + field("Direction", "CallDirection", "Outgoing" if out else "Incoming")
-                    + field("Status", "CallStatus", "Missed" if not out else "Established")
-                    + field("TimeStamp", "TimeStamp", when) + field("Duration", "TimeSpan", f"00:{i % 60:02d}:{(7 * i) % 60:02d}")
-                    + field("VideoCall", "Boolean", "False")
-                    + '<multiModelField name="Parties" type="Party">'
-                    + party(ids, owner, None, "From" if out else "To", True)
-                    + party(ids, peer, f"Synthetic Caller {i}", "To" if out else "From", False)
-                    + "</multiModelField></model>")
-            for i in range(a.contacts):
-                ids.extraction = "1" if a.sim else "0"
-                if a.unassigned and i == a.contacts - 1:
-                    ids.extraction = None
-                add("Contact",
-                    f'<model {ids.attrs("Contact")}>' + field("Source", "String", "Phone")
-                    + field("Name", "String", f"Synthetic Contact {i}") + field("Account", "String", None)
-                    + field("TimeCreated", "TimeStamp", BASE_TIME - datetime.timedelta(days=i))
-                    + '<multiModelField name="Entries" type="ContactEntry">'
-                    + f'<model {ids.attrs("PhoneNumber")}>' + field("Category", "String", "Mobile")
-                    + field("Value", "String", f"+999 {3000000 + i:07d}") + "</model>"
-                    + f'<model {ids.attrs("EMailAddress")}>' + field("Category", "String", "Home")
-                    + field("Value", "String", f"contact{i}@example.invalid") + "</model>"
-                    + "</multiModelField></model>")
-            ids.extraction = "0"
-            for i in range(a.locations):
-                add("Location",
-                    f'<model {ids.attrs("Location")}>' + field("Source", "String", "Google Maps")
-                    + field("TimeStamp", "TimeStamp", BASE_TIME + datetime.timedelta(minutes=13 * i))
-                    + field("Name", "String", f"Synthetic place {i}")
-                    + '<modelField name="Position" type="Coordinate">'
-                    + f'<model {ids.attrs("Coordinate")}>' + field("Latitude", "Double", f"{50 + (i % 1000) / 1000:.6f}")
-                    + field("Longitude", "Double", f"{8 + (i % 997) / 1000:.6f}") + "</model></modelField>"
-                    + field("GpsHorizontalAccuracy", "Double", "12.5") + "</model>")
-            if a.incomplete:
-                when = BASE_TIME + datetime.timedelta(days=30)
-                fid, local = tagged("Image", "missing.jpg", "/data/media/0/DCIM/missing.jpg", b"\xff\xd8\xff", when)
-                payloads.pop()   # listed in taggedFiles, content not in the ZIP
-                tagged("Video", "VID_0001.mp4", "/data/media/0/DCIM/Camera/VID_0001.mp4", b"\x00\x00\x00\x18ftypmp42",
-                       when, {"EXIFCaptureTime": "2026-02-01T10:00:00.000+01:00", "Width": "1920", "Height": "1080",
-                              "EXIFCameraMaker": "Synthetic", "EXIFCameraModel": "Cam 1",
-                              "Associated Location Latitude": "50.1", "Associated Location Longitude": "8.6",
-                              "ExifEnumOrientation": "1"})
-                tagged("Document", "report.pdf", "/data/media/0/Download/report.pdf", b"%PDF-1.4 synthetic", when,
-                       {"Capture Timestamp": "01/02/2026 10:00:00"})
-                tagged("Database", "app.db", "/data/data/com.example/databases/app.db", b"SQLite format 3\x00", when)
-                no_content = (f'<model {ids.attrs("Attachment", extra=f" file_id={quoteattr(fid)}")}>'
-                              + field("Filename", "String", "missing.jpg")
-                              + field("ContentType", "String", "image/jpeg") + "</model>")
-                url_only = (f'<model {ids.attrs("Attachment")}>'
-                            + field("URL", "String", "https://example.invalid/shared/item") + "</model>")
-                for i, (att, state) in enumerate(((no_content, "Intact"), (url_only, "Intact"), ("", "Deleted"))):
-                    add("InstantMessage",
-                        f'<model {ids.attrs("InstantMessage", state)}>' + field("Source", "String", "WhatsApp")
-                        + '<modelField name="From" type="Party">' + party(ids, "+999 4000000", None, "From", False)
-                        + "</modelField>"
-                        + field("TimeStamp", "TimeStamp", when + datetime.timedelta(minutes=i))
-                        + f'<multiModelField name="Attachments" type="Attachment">{att}</multiModelField>'
-                        + field("Type", "InstantMessageType", "AppMessage") + "</model>")
-                add("Call", f'<model {ids.attrs("Call")}>' + field("Source", "String", "Synthetic VoIP")
-                    + field("Direction", "CallDirection", "Incoming") + "</model>")
-                add("Contact", f'<model {ids.attrs("Contact")}>' + field("Source", "String", "Phone") + "</model>")
-                add("Location",
-                    f'<model {ids.attrs("Location")}>' + field("Source", "String", "Google Maps")
-                    + '<modelField name="Position" type="Coordinate">'
-                    + f'<model {ids.attrs("Coordinate")}>' + field("Latitude", "Double", "50.5")
-                    + field("Longitude", "Double", "8.5") + "</model></modelField></model>")
-            if _Type.current:
-                mf.write("</modelType>\n")
-        n_attach = len(payloads)
-        fillers = []
-        file_extraction[0] = "2" if a.sd else "0"
-        for i in range(a.filler_files):
-            when = BASE_TIME - datetime.timedelta(hours=i)
-            name = f"file{i:07d}.bin"
-            data = rnd.randbytes(a.filler_size)
-            tagged("Uncategorized", name, f"/data/data/com.example.synthetic/files/{name}", data, when)
-            fillers.append(payloads.pop())
+    def node(nid, name, device_path, data, category, when, report_path, extra=None):
+        db.add("Nodes", {"Id": nid, "Type": "2", "Name": name, "AbsolutePath": device_path, "Size": str(len(data)),
+                         "Md5": hashlib.md5(data).hexdigest(), "Sha256": hashlib.sha256(data).hexdigest(),
+                         "Tag": category, "Deleted": "1", "SourceExtraction": g.ext_uuid[file_extraction[0]],
+                         "SourceIndex": "1", "FileSystemId": fs_id, "CreationTime": db_ts(when),
+                         "ModifyTime": db_ts(when), "SourceApplicationName": None, "DedupHash": None},
+               {"Type": "integer", "Size": "bigint", "Deleted": "smallint", "SourceIndex": "bigint",
+                "CreationTime": "timestamp without time zone", "ModifyTime": "timestamp without time zone"})
+        if report_path:
+            db.add("ReportPaths", {"Id": nid, "Path": report_path.replace("\\", "/")})
+        for k, v in (extra or {}).items():   # NodesMetaData values are JSON strings in the database
+            db.add("NodesMetaData", {"Id": g.uuid(), "NodeDtoId": nid, "Name": k, "Value": json.dumps(v)})
+
+    models: list[tuple[str, str]] = []       # (model type, xml) in report.xml order
+    n_msg = 0
+    duplicate_xml = None
+    for c in range(a.chats):
+        app = APPS[c % len(APPS)]
+        peer = f"+999 {1000000 + c:07d}"
+        start = BASE_TIME + datetime.timedelta(days=c)
+        chat_id = g.uuid()
+        msgs = []
+        for m in range(a.messages_per_chat):
+            n_msg += 1
+            when = start + datetime.timedelta(minutes=7 * m)
+            out = m % 2 == 1
+            body = " ".join(rnd.choice(WORDS) for _ in range(rnd.randint(3, 12)))
+            mid = g.uuid()
+            att = ""
+            if a.attachment_every and n_msg % a.attachment_every == 0:
+                name = f"IMG-{when:%Y%m%d}-WA{n_msg:06d}.png"
+                fid, local = tagged("Image", name, f"/data/media/0/{app}/Media/{name}",
+                                    png(f"synthetic image {n_msg}".encode()), when)
+                att, _ = g.model("Attachments", "Attachment", [("Filename", "String", name),
+                                                               ("ContentType", "String", "image/png")],
+                                 db_extra={"NodeId": fid, "InstantMessageDtoId": mid}, model_table=False)
+                att = att.replace('type="Attachment"', f'type="Attachment" file_id={quoteattr(fid)}', 1)
+                att = att.replace("</model>", field("attachment_extracted_path", "String", local) + "</model>")
+            if a.db_extras and c == 0 and m == 0:   # an attachment whose node does not exist (both: no file)
+                miss, _ = g.model("Attachments", "Attachment", [("Filename", "String", "gone.jpg")],
+                                  db_extra={"NodeId": g.uuid(), "InstantMessageDtoId": mid}, model_table=False)
+                att += miss
+            frm = g.party("InstantMessages_From", mid, owner if out else peer, None if out else f"Synthetic Peer {c}",
+                          "From", out)
+            to = g.party("InstantMessages_To", mid, peer if out else owner, f"Synthetic Peer {c}" if out else None,
+                         "To", not out)
+            db_chat = chat_id if not (a.db_extras and c == 0 and m == 1) else g.uuid()   # chat row missing
+            xml, _ = g.model("InstantMessages", "InstantMessage",
+                             [("Source", "String", app), ("Body", "String", body),
+                              ("Identifier", "String", g.uuid().replace("-", "").upper()),
+                              ("TimeStamp", "TimeStamp", when), ("Status", "MessageStatus", "Sent" if out else "Read"),
+                              ("Type", "InstantMessageType", "AppMessage")],
+                             "Deleted" if m == 5 else "Intact", mid=mid, db_extra={"ChatId": db_chat},
+                             children='<modelField name="From" type="Party">' + frm + "</modelField>"
+                                      + '<multiModelField name="To" type="Party">' + to + "</multiModelField>"
+                                      + f'<multiModelField name="Attachments" type="Attachment">{att}'
+                                        "</multiModelField>")
+            msgs.append(xml)
+            if a.xml_duplicate and duplicate_xml is None:
+                duplicate_xml = xml
+        parts = (g.party("Chats_Participants", chat_id, peer, f"Synthetic Peer {c}", None, False)
+                 + g.party("Chats_Participants", chat_id, owner, None, None, True))
+        xml, _ = g.model("Chats", "Chat", [("Source", "String", app), ("Id", "String", f"{peer.replace(' ', '')}@chat.example.invalid"),
+                                           ("Name", "String", f"Synthetic Peer {c}"), ("ChatType", "ChatType", "OneOnOne"),
+                                           ("StartTime", "TimeStamp", start)], mid=chat_id,
+                         children='<multiModelField name="Participants" type="Party">' + parts + "</multiModelField>"
+                                  + '<multiModelField name="Messages" type="InstantMessage">' + "".join(msgs)
+                                  + "</multiModelField>")
+        models.append(("Chat", xml))
+    if duplicate_xml:
+        models.append(("InstantMessage", duplicate_xml))
+
+    def call(i, when, out, status, peer, with_time=True, with_parties=True):
+        cid = g.uuid()
+        parties = ""
+        if with_parties:
+            parties = (g.party("Calls_Parties", cid, owner, None, "From" if out else "To", True)
+                       + g.party("Calls_Parties", cid, peer, f"Synthetic Caller {i}", "To" if out else "From", False))
+        fields = [("Source", "String", "Phone"), ("Direction", "CallDirection", "Outgoing" if out else "Incoming")]
+        if status:
+            fields.append(("Status", "CallStatus", status))
+        if with_time:
+            fields += [("TimeStamp", "TimeStamp", when), ("Duration", "TimeSpan", f"00:{i % 60:02d}:{(7 * i) % 60:02d}"),
+                       ("VideoCall", "Boolean", "False")]
+        xml, _ = g.model("Calls", "Call", fields, mid=cid,
+                         children=('<multiModelField name="Parties" type="Party">' + parties + "</multiModelField>")
+                         if parties else "")
+        models.append(("Call", xml))
+
+    for i in range(a.calls):
+        out = i % 2 == 0
+        call(i, BASE_TIME + datetime.timedelta(hours=3 * i), out, "Missed" if not out else "Established",
+             f"+999 {2000000 + i:07d}")
+    if a.all_call_statuses:
+        words = list(CODE["CallStatus"]) if a.db_extras else [w for w in CODE["CallStatus"] if w != "SomethingNew"]
+        for k, word in enumerate(words):
+            call(100 + k, BASE_TIME + datetime.timedelta(hours=50 + k), False, word, f"+999 {2100000 + k:07d}")
+    elif a.db_extras:
+        call(199, BASE_TIME + datetime.timedelta(hours=99), False, "SomethingNew", "+999 2199999")
+    for i in range(a.contacts):
+        g.extraction = "1" if a.sim else "0"
+        if a.unassigned and i == a.contacts - 1:
+            g.extraction = None
+        kid = g.uuid()
+        entries = ""
+        for etype, domain, cat, value in (("PhoneNumber", "Phone", "Mobile", f"+999 {3000000 + i:07d}"),
+                                          ("EmailAddress", "Email", "Home", f"contact{i}@example.invalid")):
+            exml, _ = g.model("ContactEntries", etype, [("Category", "String", cat), ("Value", "String", value)],
+                              db_extra={"ContactDtoId": kid, "Discriminator": f"{etype}Dto", "Domain": domain},
+                              model_table=False)
+            entries += exml
+        extra = {"Notes": "a~!!~b"} if a.db_extras and i == 0 else None   # NUL marker, column not in report.xml
+        xml, _ = g.model("Contacts", "Contact", [("Source", "String", "Phone"), ("Name", "String", f"Synthetic Contact {i}"),
+                                                 ("Account", "String", None),
+                                                 ("TimeCreated", "TimeStamp", BASE_TIME - datetime.timedelta(days=i))],
+                         mid=kid, db_extra=extra,
+                         children='<multiModelField name="Entries" type="ContactEntry">' + entries + "</multiModelField>")
+        models.append(("Contact", xml))
+    g.extraction = "0"
+
+    def location(i, with_time=True, name=True):
+        lid, pid = g.uuid(), g.uuid()
+        pos, _ = g.model("Coordinates", "Coordinate", [("Latitude", "Double", f"{50 + (i % 1000) / 1000:.6f}"),
+                                                       ("Longitude", "Double", f"{8 + (i % 997) / 1000:.6f}")],
+                         mid=pid, model_table=False)
+        fields = [("Source", "String", "Google Maps")]
+        if with_time:
+            fields.append(("TimeStamp", "TimeStamp", BASE_TIME + datetime.timedelta(minutes=13 * i)))
+        if name:
+            fields += [("Name", "String", f"Synthetic place {i}"), ("GpsHorizontalAccuracy", "Double", "12.5")]
+        xml, _ = g.model("Locations", "Location", fields, mid=lid, db_extra={"PositionId": pid},
+                         children='<modelField name="Position" type="Coordinate">' + pos + "</modelField>")
+        models.append(("Location", xml))
+
+    for i in range(a.locations):
+        location(i)
+    if a.incomplete:
+        when = BASE_TIME + datetime.timedelta(days=30)
+        fid, _local = tagged("Image", "missing.jpg", "/data/media/0/DCIM/missing.jpg", b"\xff\xd8\xff", when,
+                             content=False)   # listed in taggedFiles, content not in the ZIP
+        tagged("Video", "VID_0001.mp4", "/data/media/0/DCIM/Camera/VID_0001.mp4", b"\x00\x00\x00\x18ftypmp42",
+               when, {"EXIFCaptureTime": "2026-02-01T10:00:00.000+01:00", "Width": "1920", "Height": "1080",
+                      "EXIFCameraMaker": "Synthetic", "EXIFCameraModel": "Cam 1",
+                      "Associated Location Latitude": "50.1", "Associated Location Longitude": "8.6",
+                      "ExifEnumOrientation": "1"})
+        tagged("Document", "report.pdf", "/data/media/0/Download/report.pdf", b"%PDF-1.4 synthetic", when,
+               {"Capture Timestamp": "01/02/2026 10:00:00"})
+        tagged("Database", "app.db", "/data/data/com.example/databases/app.db", b"SQLite format 3\x00", when)
+        for k, kind in enumerate(("no_content", "url_only", "empty")):
+            mid = g.uuid()
+            att = ""
+            if kind == "no_content":
+                att, _ = g.model("Attachments", "Attachment", [("Filename", "String", "missing.jpg"),
+                                                               ("ContentType", "String", "image/jpeg")],
+                                 db_extra={"NodeId": fid, "InstantMessageDtoId": mid}, model_table=False)
+                att = att.replace('type="Attachment"', f'type="Attachment" file_id={quoteattr(fid)}', 1)
+            elif kind == "url_only":
+                att, _ = g.model("Attachments", "Attachment", [("URL", "String", "https://example.invalid/shared/item")],
+                                 db_extra={"NodeId": g.uuid(), "InstantMessageDtoId": mid}, model_table=False)
+            frm = g.party("InstantMessages_From", mid, "+999 4000000", None, "From", False)
+            xml, _ = g.model("InstantMessages", "InstantMessage",
+                             [("Source", "String", "WhatsApp"), ("TimeStamp", "TimeStamp", when + datetime.timedelta(minutes=k)),
+                              ("Type", "InstantMessageType", "AppMessage")],
+                             "Deleted" if kind == "empty" else "Intact", mid=mid, db_extra={"ChatId": NULL_UUID},
+                             children='<modelField name="From" type="Party">' + frm + "</modelField>"
+                                      + f'<multiModelField name="Attachments" type="Attachment">{att}</multiModelField>')
+            models.append(("InstantMessage", xml))
+        xml, _ = g.model("Calls", "Call", [("Source", "String", "Synthetic VoIP"),
+                                           ("Direction", "CallDirection", "Incoming")])
+        models.append(("Call", xml))
+        xml, _ = g.model("Contacts", "Contact", [("Source", "String", "Phone")])
+        models.append(("Contact", xml))
+        location(900, with_time=False, name=False)
+    info_items = [("0", "DeviceInfoSelectedManufacturer", "Synthetic"), ("0", "IMEI", "000000000000000")]
+    if a.sim:
+        info_items.append(("1", "ICCID", "89000000000000000000"))
+    if a.no_device_info:
+        info_items = []
+    for xid, name, value in info_items:   # DeviceInfoEntry models, as in the real report.xml and database
+        g.extraction = xid
+        xml, _ = g.model("DeviceInfoEntries", "DeviceInfoEntry", [("EntryName", "String", name),
+                                                                  ("EntryValue", "String", value)])
+        models.append(("DeviceInfoEntry", xml))
+    g.extraction = "0"
+    n_attach = len(payloads)
+    fillers = []
+    file_extraction[0] = "2" if a.sd else "0"
+    for i in range(a.filler_files):
+        when = BASE_TIME - datetime.timedelta(hours=i)
+        name = f"file{i:07d}.bin"
+        data = rnd.randbytes(a.filler_size)
+        tagged("Uncategorized", name, f"/data/data/com.example.synthetic/files/{name}", data, when)
+        fillers.append(payloads.pop())
+    file_extraction[0] = "0"
+    if a.db_extras:   # capture time: report.xml gives UTC, database.db the EXIF local time without zone (real UFDR)
+        tagged("Image", "IMG_LOCAL.jpg", "/data/media/0/DCIM/Camera/IMG_LOCAL.jpg", png(b"local time"), BASE_TIME,
+               {"EXIFCaptureTime": "2026-02-01T09:00:00.000+00:00"},
+               db_meta={"EXIFCaptureTime": "01.02.2026 10:00:00"})
+    if a.db_extras and payloads:   # same content as the first tagged file, under another path: database only
+        first = next(iter(db.tables["ReportPaths"]["rows"]))
+        n = next(r for r in db.tables["Nodes"]["rows"] if r["Id"] == first["Id"])
+        node(g.uuid(), n["Name"], "/data/media/0/Pictures/copy-" + n["Name"], next(p for lp, p in payloads + fillers
+                                                                                  if lp == first["Path"]),
+             n["Tag"], BASE_TIME, first["Path"])
+
+    with zipfile.ZipFile(a.out, "w", allowZip64=True) as z:
         info = zipfile.ZipInfo("report.xml", date_time=(2026, 3, 1, 8, 0, 0))
         info.compress_type = zipfile.ZIP_DEFLATED
         with z.open(info, "w", force_zip64=True) as zi:
-            w = lambda s: zi.write(s.encode("utf-8"))
+            w = lambda s: zi.write(s.encode("utf-8"))   # noqa: E731
             w('<?xml version="1.0" encoding="utf-8"?>\n')
             w(f'<project id="{project_id}" name="Synthetic UFDR" reportVersion="{REPORT_VERSION}" licenseID="" '
               f'containsGarbage="False" extractionType="FileSystem" xmlns="{NS}">\n')
-            w('<sourceExtractions><extractionInfo id="0" name="Synthetic extraction" isCustomName="False" '
-              'type="FileSystem" deviceName="Synthetic phone" fullName="Synthetic phone" index="0" IsPartialData="False" />'
-              + ('<extractionInfo id="1" name="SIM" isCustomName="False" type="SIM" deviceName="SIM" '
-                 'fullName="Synthetic SIM card" index="1" IsPartialData="False" />' if a.sim else "")
-              + ('<extractionInfo id="2" name="SD Card" isCustomName="False" type="FileSystem" deviceName="SD Card" '
-                 'fullName="Synthetic memory card" index="2" IsPartialData="False" />' if a.sd else "")
-              + '</sourceExtractions>\n')
-            info_items = [("0", "DeviceInfoSelectedManufacturer", "Synthetic"), ("0", "IMEI", "000000000000000")]
-            if a.sim:
-                info_items.append(("1", "ICCID", "89000000000000000000"))
+            w("<sourceExtractions>" + "".join(
+                f'<extractionInfo id="{xid}" name="{name}" isCustomName="False" type="{xtype}" '
+                f'deviceName="{full.replace("Synthetic ", "").title()}" fullName="{full}" index="{xid}" '
+                'IsPartialData="False" />' for xid, name, xtype, _code, full in extractions) + "</sourceExtractions>\n")
             if a.case:   # structure as UFEDLib CaseInformation.cs reads it; labels as in Cellebrite reports
                 w('<caseInformation>' + "".join(
                     f'<field name="{n}" isSystem="False"><![CDATA[{v}]]></field>'
                     for n, v in (("Case number", "SYNTH-CASE-0001"), ("Evidence number", "SYNTH-EX-0001"),
                                  ("Examiner name", "Synthetic Examiner"))) + '</caseInformation>\n')
-            if a.no_device_info:
-                info_items = []
-            w('<metadata section="Device Info">' + "".join(
-                f'<item id="{ids.uuid()}" name="{n}" sourceExtraction="{e}"><![CDATA[{v}]]></item>'
-                for e, n, v in info_items) + "</metadata>\n")
+            if a.xml_device_info or a.no_db:   # older reports carry it in report.xml
+                w('<metadata section="Device Info">' + "".join(
+                    f'<item id="{g.uuid()}" name="{n}" sourceExtraction="{e}"><![CDATA[{v}]]></item>'
+                    for e, n, v in info_items) + "</metadata>\n")
             w("<taggedFiles>\n")
             for x in files_xml:
                 w(x + "\n")
             w("</taggedFiles>\n<decodedData>\n")
-            with open(models_path, encoding="utf-8") as mf:
-                for block in iter(lambda: mf.read(1 << 20), ""):
-                    w(block)
+            current = None
+            for mtype, xml in models:
+                if mtype != current:
+                    if current:
+                        w("</modelType>\n")
+                    w(f'<modelType type="{mtype}">\n')
+                    current = mtype
+                w(xml + "\n")
+            if current:
+                w("</modelType>\n")
             w("</decodedData>\n</project>\n")
         for local, data in payloads + fillers:
             z.writestr(zipfile.ZipInfo(local, date_time=(2026, 3, 1, 8, 0, 0)), data, zipfile.ZIP_STORED)
-        entries = [("Manufacturer", "Synthetic"), ("Model", "Synthetic phone"), ("IMEI", "000000000000000"),
-                   ("OS Version", "15")]
-        z.writestr("DbData/database.json", json.dumps({"DeviceId": device_id}), zipfile.ZIP_DEFLATED)
-        if a.device_db:
-            z.writestr("DbData/database.db", device_db(device_id, entries, Path(tmp)), zipfile.ZIP_STORED)
+        if not a.no_db:
+            z.writestr("DbData/database.json", json.dumps({"DeviceId": device_id, "DatabaseVersion": "synthetic"}),
+                       zipfile.ZIP_DEFLATED)
+            parents_last = ["InstantMessages_From", "InstantMessages_To", "Attachments", "Calls_Parties",
+                            "Chats_Participants", "ContactEntries", "Coordinates", "NodesMetaData", "ReportPaths"]
+            with tempfile.TemporaryDirectory() as tmp:
+                p = Path(tmp) / "db.dump"
+                pgdump_writer.write(p, f"device_{device_id}", db.dump(f"device_{device_id}", parents_last),
+                                    a.db_compression)
+                z.write(p, "DbData/database.db", zipfile.ZIP_STORED)
     print(f"{a.out}: {n_msg} messages in {a.chats} chats, {a.calls} calls, {a.contacts} contacts, "
-          f"{a.locations} locations, {n_attach} attachments, {len(fillers)} other files")
+          f"{a.locations} locations, {n_attach} attachments, {len(fillers)} other files, "
+          f"database.db {'no' if a.no_db else 'yes'}")
     return 0
 
 
