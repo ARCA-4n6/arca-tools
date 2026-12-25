@@ -168,36 +168,39 @@ def test_record_id_changes_only_with_the_type(core):
 
 def test_lava_export(core, tmp_path):
     """The LAVA exporter takes the new types from the common fields: e-mail as messages of service email with
-    subject and cc, web history, app usage, and events in the table of their source artifact with time, text,
-    parties and attrs."""
+    subject and cc, web history, app usage, and events with time, text, parties and attrs, each in the place and
+    under the name the LEAPPs would use."""
     from arca_tools.exporters.lava import export
     lava = tmp_path / "lava"
     stats = export(core["xml"][0], lava, progress=lambda m: None)
     assert stats["skipped_types"] == {}
     db = sqlite3.connect(lava / "_lava_artifacts.db")
     db.row_factory = sqlite3.Row
-    mails = [dict(r) for r in db.execute('SELECT * FROM "arca_messages_email" ORDER BY timestamp')]
+    meta = json.loads((lava / "_lava_data.lava").read_text())
+    table = {(c, a["name"]): a["tablename"] for c, arts in meta["artifacts"].items() for a in arts}
+    mails = [dict(r) for r in db.execute(f'SELECT * FROM "{table["Email", "Gmail - Emails"]}" ORDER BY timestamp')]
     assert len(mails) == 2 and {m["service"] for m in mails} == {"email"}
     assert (mails[0]["subject"], mails[0]["cc"], mails[0]["recipients"], mails[0]["sender"]) == (
         "Synthetic subject", "copy@example.invalid", "peer@example.invalid", "owner@example.invalid")
     assert mails[0]["direction"] == "outgoing" and mails[0]["missing_files"].startswith("attachment (not_in_source)")
-    (web,) = [dict(r) for r in db.execute('SELECT * FROM "arca_web_history"')]
+    (web,) = [dict(r) for r in db.execute(f'SELECT * FROM "{table["Browsers", "Chrome - Web History"]}"')]
     assert (web["url"], web["title"], web["time_role"], web["scope"]) == ("https://example.invalid/a",
                                                                           "Synthetic page", "last_visited", "url")
-    apps = [dict(r) for r in db.execute('SELECT * FROM "arca_app_usage" ORDER BY timestamp')]
+    apps = [dict(r) for r in db.execute(f'SELECT * FROM "{table["Device Activity", "App Usage"]}" ORDER BY timestamp')]
     assert {(a["app"], a["activity"], a["time_role"]) for a in apps} >= {
         ("com.example.one", "launch", "start"), ("com.example.one", "summary", "last_used"),
         ("com.example.two", "other", "x-ufed.starttime")}
-    # one table per source artifact: the notification kept as other (no time) is there too
-    note, related = [dict(r) for r in db.execute('SELECT * FROM "arca_ufed_notification" ORDER BY timestamp DESC')]
+    # notifications of all apps in one artifact (Device Activity); the one kept as other (no time) is under its
+    # source artifact
+    (note,) = [dict(r) for r in db.execute(f'SELECT * FROM "{table["Device Activity", "Notifications"]}"')]
+    (related,) = [dict(r) for r in db.execute(f'SELECT * FROM "{table["Other", "Notification"]}"')]
     assert related["timestamp"] is None and json.loads(related["attributes"])["x-arca-tools.intended_type"] == "event"
     assert note["time_role"] == "x-ufed.timestamp" and note["timestamp"]
     assert note["text"] == "Synthetic notification text" and "+999 5000000" in note["parties"]
     assert json.loads(note["attributes"])["title"] == "Synthetic title"
-    events = [dict(r) for r in db.execute('SELECT * FROM "arca_ufed_deviceevent"')]
+    events = [dict(r) for t in (table["Device Activity", "Device State"], table["Device Activity", "Power"])
+              for r in db.execute(f'SELECT * FROM "{t}"')]
     assert {e["time_role"] for e in events} == {"start"} and all(e["timestamp"] for e in events)
-    meta = json.loads((lava / "_lava_data.lava").read_text())
-    assert "ARCA Messages - email" in [a["name"] for a in meta["artifacts"]["Messages"]]
 
 
 def _log(pkg):

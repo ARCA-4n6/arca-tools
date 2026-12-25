@@ -1,0 +1,63 @@
+# SPDX-License-Identifier: Apache-2.0
+# Where the LAVA exporter puts the records of an app: the category in which the LEAPPs list the artifacts of that app.
+# LEAPP artifacts are named "<App> - <what>"; an app is listed here if its artifacts are in one category,
+# apart from account data and the exceptions below.
+# Names are compared as a whole, ignoring case. An app that is not listed gets the category of the record type.
+#
+# Source: category and name of all artifacts in ALEAPP commit 4de5059 and iLEAPP commit 78b8b6e (scripts/artifacts).
+# Take new names only from the source of the LEAPPs.
+
+[app]
+"AI Assistants" = ["ChatGPT", "Copilot", "Grok", "Nova"]
+"Photos & Media" = ["Aves Gallery", "Calculator Lock", "CapCut", "ColorOS Gallery", "Fossify Gallery",
+    "GalleryVault", "Google Photos", "HLD Vault", "KeepSafe", "Locked Secret Calculator Vault", "NQ Vault",
+    "Private Photo Vault", "Samsung Gallery", "Samsung Voice Recorder", "Secret Calculator Photo Vault"]
+"Health & Fitness" = ["Adidas Running", "AllTrails", "Fitbit", "Garmin", "Garmin Connect", "Google Fit (GMS)",
+    "Health Connect", "Health Mate", "Loop Habit Tracker", "Map My Walk", "Nike", "OpenTracks", "Oura", "Puma",
+    "Runkeeper", "Samsung Health", "Sleep as Android", "Slopes", "Strava", "Zepp Life"]
+"Dating" = ["Badoo", "Bumble", "Grindr", "Hinge", "Skout", "Tinder"]
+"Cloud & Files" = ["Adobe Acrobat Reader", "Box", "Cello", "ColorOS File Manager", "Dropbox", "Dubox", "Files App",
+    "Files By Google", "Google Drive", "iCloud", "Linkbox", "MEGA", "My Files", "OneDrive", "OPPO Documents",
+    "Proton Drive", "Samsung Quick Share", "Samsung Secure Folder", "Seal", "Syncthing", "vivo File Manager",
+    "Xender"]
+"Browsers" = ["Android Browser", "Brave", "Chromium", "DuckDuckGo", "Firefox", "Google App", "Mi Browser",
+    "Onion Browser", "Opera Browser", "Ornet Browser", "Safari", "Safari Browser", "Samsung Internet", "Tor Browser"]
+"Messaging" = ["BOTIM", "Burner", "CoverMe", "Discord", "Dust", "Element X", "Facebook Messenger", "Google Chat",
+    "Google Messages", "Google Voice", "GroupMe", "IMO", "IMO HD Chat", "Jami", "JusTalk", "JusTalk Kids",
+    "KakaoTalk", "Line", "Microsoft Teams", "Potato Chat", "Private SMS Box", "Session", "Signal", "Silent Phone",
+    "SimpleX", "SimpleX Chat", "Skype", "Slack", "Snapchat", "Teams", "Telegram", "Telegram X", "Teleguard",
+    "Text Free", "Text Now", "TextNow", "Threema", "Truecaller", "Viber", "WAMR", "WeChat", "WhatsApp",
+    "WhatsApp Business", "Wickr", "Wire", "Zalo", "Zangi Messenger"]
+"Email" = ["Android Email", "Apple Email", "Apple Mail", "FairEmail", "freenet Mail", "Gmail",
+    "GMX, WEB.DE and 1&1 Mail", "K-9 Mail", "Mail.ru Mail", "Outlook", "Proton Mail", "ProtonMail", "Telekom Mail",
+    "Thunderbird", "Tutanota", "Yahoo Mail"]
+"Music, Video & News" = ["AntennaPod", "Citizen", "CNN", "Disney+", "Feeder", "Google Play Movies & TV", "Kiwix",
+    "Netflix", "New York Times", "NewPipe", "Prime Video", "Roblox", "Spotify", "Twitch", "Wikipedia"]
+"Locations & Maps" = ["Apple Maps", "Breezy Weather", "Citymapper", "Foursquare Pilgrim", "Google Find My Device",
+    "Google Maps", "Life360", "Organic Maps", "Oruxmaps", "OsmAnd", "Samsung Find", "Swissmeteo", "Trail Sense",
+    "Waze", "what3words"]
+"Social Media" = ["BeReal", "Bluesky", "Clubhouse", "Facebook", "Foursquare Swarm", "GETTR", "Instagram", "LIKEE",
+    "LinkedIn", "Locket", "Mastodon", "MeWe", "Odnoklassniki", "Pinterest", "Reddit", "RedReader", "Sora",
+    "Threads", "TikTok", "Truth Social", "Tusky", "Twitter", "Twitter X", "Untappd", "Weibo", "Xiaohongshu (RED)"]
+"Finance & Payments" = ["Apple Wallet", "BRD (BreadWallet)", "bunq", "Cash App", "Catima", "Coinbase",
+    "Coinbase Wallet", "Exodus", "Google Wallet", "MetaMask", "PayPal", "Revolut", "Samsung Wallet", "Splitwise",
+    "Tonkeeper", "Trust Wallet", "Twint", "Venmo", "Vipps", "Zelle"]
+"Productivity" = ["Apple Notes", "Calendar", "Fossify Calendar", "Google Calendar", "Google Docs", "Google Keep",
+    "Google Sheets", "Google Translate", "Joplin", "Notes", "Notion", "Orgzly", "Private Notepad",
+    "Samsung Reminder", "Tasks.org", "Todoist"]
+"Shopping & Marketplaces" = ["Amazon", "Amazon Shopping", "Craigslist", "Depop", "eBay", "Etsy", "Home Depot",
+    "kleinanzeigen.de", "kleinanzeigen.de App", "Lidl Plus", "OfferUp", "Vinted", "Zillow"]
+"Travel & Vehicles" = ["Airbnb", "Android Auto", "Booking", "DHL", "PayByPhone", "Ryanair", "SBB Mobile", "Uber",
+    "United"]
+"Smart Home & Connected Devices" = ["August", "Beats", "Dahua CCTV", "Dahua IoT", "Dahua Technology (DMSS)",
+    "DJI Drone", "Easy4ip", "Google Home", "Hikvision", "IFTTT", "LG ThinQ", "myQ", "Nest", "Phone Link",
+    "Samsung Family Hub", "Wear OS"]
+"Calls & Contacts" = ["FaceTime", "Google Duo", "Google Phone", "Hiya", "Houseparty", "Jitsi Meet",
+    "Samsung Phone", "Samsung Visual Voicemail", "Zoom"]
+
+# Apps whose calls or contacts the LEAPPs list elsewhere than the rest of the app.
+[app_call]
+"Calls & Contacts" = ["BOTIM", "KakaoTalk", "Private SMS Box"]
+
+[app_contact]
+"Calls & Contacts" = ["BOTIM", "KakaoTalk", "Private SMS Box", "Zangi Messenger"]

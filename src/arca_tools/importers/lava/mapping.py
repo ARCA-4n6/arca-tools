@@ -462,3 +462,13 @@ WEB_TABLES = {
 LOCATION_TABLES = ("get_appsemloc", "get_life360_locations", "gmsodlhpathpoints")
 TABLES = {"get_calllog": Mapper.calllog, "contacts": Mapper.contacts, "get_usagestats": Mapper.usagestats,
           **{t: Mapper.web for t in WEB_TABLES}, **{t: Mapper.location for t in LOCATION_TABLES}}
+# Record type of the tables in TABLES. A row that does not fit its table's type becomes other.
+TABLE_TYPES = {"get_calllog": "call", "contacts": "contact", "get_usagestats": "app_usage",
+               **{t: "web_visit" for t in WEB_TABLES}, **{t: "location" for t in LOCATION_TABLES}}
+
+
+def possible_types(a: Artifact) -> set[str]:
+    """Every record type the rows of an artifact can give (also after importers.common.checked)."""
+    if a.conv:
+        return {"message"}
+    return {TABLE_TYPES[a.table], "other"} if a.table in TABLE_TYPES else {"other"}

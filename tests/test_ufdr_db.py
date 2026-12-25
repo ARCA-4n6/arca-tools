@@ -213,4 +213,4 @@ def test_conversation_label_both_ways(arca_spec, tmp_path):
     for s in ("xml", "db"):
         imp(arca_spec, u, tmp_path / f"{s}.arca", s)
         export(tmp_path / f"{s}.arca", tmp_path / f"{s}_lava", progress=lambda m: None)
-        assert conversation_column(tmp_path / f"{s}_lava", "ARCA Messages - whatsapp") == want, s
+        assert conversation_column(tmp_path / f"{s}_lava", "WhatsApp - Messages") == want, s

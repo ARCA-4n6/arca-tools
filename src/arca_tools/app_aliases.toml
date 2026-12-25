@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: Apache-2.0
+# Short names for --app. Matching ignores case; 'apps' are whole names, 'artifact_prefixes' the start of a tool's
+# artifact name. Add a name only after checking it in the tool's source, documentation or output.
+#
+# Sources: package ids and artifact names from ALEAPP commit e3943c8, scripts/artifacts/ (FacebookMessenger.py,
+# WhatsApp.py, whatsAppBusiness.py, telegramAndroid.py, signalAndroid.py). Further names as the tools write them, seen
+# in their output: Cellebrite UFDR reportVersion 8.5 (model field Source) and ALEAPP 2026.5.2-dev (artifact names).
+
+[messenger]
+apps = ["com.facebook.orca", "Facebook Messenger"]
+artifact_prefixes = ["Facebook Messenger - "]
+
+[whatsapp]
+apps = ["com.whatsapp"]
+artifact_prefixes = ["WhatsApp - ", "WhatsApp Log Files"]
+
+["whatsapp business"]
+apps = ["com.whatsapp.w4b"]
+artifact_prefixes = ["WhatsApp Business - "]
+
+[telegram]
+apps = ["org.telegram.messenger"]
+artifact_prefixes = ["Telegram - "]
+
+[signal]
+apps = ["org.thoughtcrime.securesms", "Signal Private Messenger"]
+artifact_prefixes = ["Signal - "]

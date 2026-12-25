@@ -1,9 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 """ARCA v0.1 package -> LAVA output folder (_lava_artifacts.db, _lava_data.lava, media/), LAVA schema v2.
 
-Usage: arca-export-lava <package.arca> <out folder> [--types message,call,contact,location,web_visit,...]
-                             [--no-media] [--no-file-list] [--operator NAME] [--target-description TEXT]
-                             [--journal-writer WRITER_ID]
+Usage: arca-export-lava <package.arca> <out folder> [--types message,call] [--app NAME] [--artifact NAME]
+                             [--app-aliases FILE] [--no-media] [--no-file-list] [--operator NAME]
+                             [--target-description TEXT] [--journal-writer WRITER_ID]
+
+Selection (arca_tools.selection): type AND (app OR artifact); without these options every record is exported. Only
+the files that the exported records refer to are copied, and with a selection the table _file_path_list lists only
+their names (without a selection: every file name of the package, as before). The selection and what it left out go
+into the receipt (selection.criteria) and onto the console; if a requested app or artifact finds nothing, the exit
+code is 1.
 
 Every export writes an export receipt (arca-spec section 7) into the output folder: arca-export-receipt.json
 (what was exported, from which runs, devices and exhibit numbers, by whom, when, SHA-256 of every output file)
@@ -12,14 +18,28 @@ appended to the package journal as an export.done event; otherwise the package i
 
 The package is opened read-only. Records are streamed from the containers (records*.jsonl) in one pass, so
 the optional position index index.sqlite is not needed; file content is found through the ZIP central
-directory. Exported are records, not raw device files: one LAVA artifact per record type (messages: one per service,
-or per source artifact if the record has no service, so e-mail (service email) is an artifact of its own; other and
-types without their own table, such as event: one per source artifact, with the main time, all times, text, parties
-and attrs as they are). Every row carries the ARCA record id, the tool and the locator, so a row in LAVA can be
-traced back to the package and from there to the original input. Every row also has a Media column with the files of its record
-and a Missing Files column listing files the source named but did not deliver (missing_files, spec 5.2).
-The conversation view names conversations by the column Conversation, a label derived per thread (Conversations);
-the column Thread keeps the thread label as delivered.
+directory. Exported are records, not raw device files, one row per record: messages, calls, contacts, locations, web
+visits and app usage in tables of their own layout; media, event, log_entry, finding and other with the main time, all
+times, text, parties and attrs as they are. Every row carries the ARCA record id, the tool, the source artifact and
+the locator, so a row in LAVA can be traced back to the package and from there to the original input. Every row also
+has a Media column with the files of its record and a Missing Files column listing files the source named but did not
+deliver (missing_files, spec 5.2). The conversation view names conversations by the column Conversation, a label
+derived per thread (Conversations); the column Thread keeps the thread label as delivered.
+
+Place and name of an artifact follow the LEAPPs (ALEAPP commit 4de5059, iLEAPP commit 78b8b6e, scripts/artifacts):
+the category belongs to the app, and app artifacts are named "<App> - <what>". First match wins (Placement):
+1. The record came from a LEAPP (provenance x-lava.category and x-lava.artifact are both filled strings and
+   x-lava.module does not start with arca_): its original category and artifact name. This is the same-tool exception
+   of arca-spec section 8; without these fields the record is placed by the rules below.
+2. app_usage, and event except searches and downloads: by type (TYPE_PLACE), one artifact per label, app in a column.
+   The LEAPPs keep usage stats and the system's notification history in Device Activity, for all apps together.
+3. The app is listed in lava_categories.toml: its category ([app_call] and [app_contact] first for calls and contacts).
+4. By type (TYPE_PLACE).
+App = attrs.app_name, else attrs.service, else attrs.app (web_visit: attrs.browser). Artifact name "<App> - <Label>",
+without an app "<Label> (<source artifact>)" or the label alone (other: the source artifact). Names that differ only in
+case are one artifact, shown in the most frequent spelling of app_name, else the service as stored (SMS, MMS and RCS
+in capitals); a package id is never merged with a display name. The module stays arca_<type>, and its description
+says that these are ARCA records, not the output of a LEAPP module.
 
 LAVA structure written as the LEAPPs write it (checked 2026-12-21 against ALEAPP scripts/lavafuncs.py and
 scripts/ilapfuncs.py, commit 760b7a2):
@@ -30,8 +50,10 @@ scripts/ilapfuncs.py, commit 760b7a2):
 - _lava_data.lava: lava_schema_version 2, parser_info, modules, artifacts by category (artifact_key, name,
   tablename, module, column_map, record_count, object_columns, data_views.conversation), meta.modules.
 - Media: media/<media_id><ext>, extraction_path "media/<media_id><ext>", media_ref_id =
-  sha1("<media_id>-<artifact name>-<name>"). The media id here is the SHA-1 of the content (the LEAPPs use
-  it for embedded media; for files they hash the source path).
+  sha1("<media_id>-<artifact key>-<name>"). The media id here is the SHA-1 of the content (the LEAPPs use
+  it for embedded media; for files they hash the source path). The LEAPPs hash the artifact name; here the artifact
+  key is used, because the name (its spelling) is known only at the end of the stream. Tables are written under a
+  temporary name and renamed at the end; a table name that two artifacts would share gets a number.
 
 Not verified: how the LAVA application itself reacts to this output (LAVA is not in the sources checked).
 """
@@ -48,12 +70,17 @@ import re
 import sqlite3
 import sys
 import time
+import tomllib
 import zipfile
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from pathlib import Path
 
-NAME, VERSION = "arca-to-lava", "0.1.0"
+from arca_tools import selection
+
+# 0.2.0: selection by type, app and artifact; places and names of the LEAPPs; columns Source Artifact, App Name, App
+NAME, VERSION = "arca-to-lava", "0.2.0"
 CHUNK = 1 << 20
+CATEGORIES = Path(__file__).with_name("lava_categories.toml")
 
 
 def sanitize_sql_name(name: str) -> str:
@@ -88,7 +115,7 @@ CREATE VIEW _lava_media_info AS SELECT lmr.id as 'media_ref_id', lmr.media_item_
     lmi.is_embedded FROM _lava_media_references as lmr LEFT JOIN _lava_media_items as lmi ON lmr.media_item_id = lmi.id;
 """
 
-PROVENANCE_COLS = ["Missing Files", "Device", "Source Tool", "Source Locator", "ARCA Record ID"]
+PROVENANCE_COLS = ["Missing Files", "Device", "Source Tool", "Source Artifact", "Source Locator", "ARCA Record ID"]
 
 
 def missing_text(missing: list) -> str | None:
@@ -101,9 +128,9 @@ def missing_text(missing: list) -> str | None:
 
 MESSAGE_COLS = [("Timestamp", "datetime"), "Time Role", "Direction", "Sender", "Sender Name", "Recipients", "Cc", "Bcc",
                 "Subject", "Message", "Thread ID", "Thread", "Conversation", "Status", ("Read", "datetime"), "Deleted",
-                ("Media", "media"), "Service"]
+                ("Media", "media"), "Service", "App Name"]
 CALL_COLS = [("Timestamp", "datetime"), "Time Role", "Direction", "Number", "Name", "Duration", "Status", "Media Type",
-             "Service", "Deleted", "Text", ("Media", "media")]
+             "Service", "App Name", "Deleted", "Text", ("Media", "media")]
 CONTACT_COLS = ["Name", "Phone Numbers", "E-Mail Addresses", "Other Identifiers", ("Created", "datetime"),
                 ("Modified", "datetime"), "Account", "Deleted", ("Media", "media")]
 LOCATION_COLS = [("Timestamp", "datetime"), "Time Role", ("Latitude", "latitude"), ("Longitude", "longitude"), "Label",
@@ -113,7 +140,7 @@ WEB_COLS = [("Timestamp", "datetime"), "Time Role", "URL", "Title", "Scope", "Br
 APP_USAGE_COLS = [("Timestamp", "datetime"), "Time Role", "App", "App Name", "Activity", "Activity As Stored",
                   "Duration", "Launch Count", "Period", "Component", "User", "Deleted", "Attributes",
                   ("Media", "media")]
-OTHER_COLS = [("Timestamp", "datetime"), "Time Role", "All Times", "Text", "Parties", "Attributes", "Raw",
+OTHER_COLS = [("Timestamp", "datetime"), "Time Role", "App", "All Times", "Text", "Parties", "Attributes", "Raw",
               ("Media", "media")]
 CONVERSATION_VIEW = {"conversationDiscriminatorColumn": "Thread ID", "conversationLabelColumn": "Conversation",
                      "textColumn": "Message", "directionColumn": "Direction", "directionSentValue": "outgoing",
@@ -121,8 +148,133 @@ CONVERSATION_VIEW = {"conversationDiscriminatorColumn": "Thread ID", "conversati
                      "mediaColumn": "Media"}
 TIME_PREFERENCE = ["message", "sent", "received", "start", "recorded", "visited", "last_visited",
                    "occurred", "last_used", "created"]
-ALL_TYPES = ("message", "call", "contact", "location", "web_visit", "app_usage", "other", "media", "event",
-             "log_entry", "finding")
+
+# Category and label by record type (rules 2 and 4 of the module docstring); categories as the LEAPPs name them.
+TYPE_PLACE = {"message": ("Messaging", "Messages"), "call": ("Calls & Contacts", "Calls"),
+              "contact": ("Calls & Contacts", "Contacts"), "location": ("Locations & Maps", "Locations"),
+              "web_visit": ("Browsers", "Web History"), "media": ("Photos & Media", "Media"),
+              "app_usage": ("Device Activity", "App Usage"), "event": ("Device Activity", "Events"),
+              "log_entry": ("Logs & Diagnostics", "Log Entries"), "finding": ("Other", "Findings"),
+              "other": ("Other", "Other")}
+EMAIL_PLACE = ("Email", "Emails")
+MEDIA_LABELS = {"image": "Images", "video": "Videos", "audio": "Audio", "document": "Documents"}
+EVENT_LABELS = {"device_state": "Device State", "power": "Power", "connectivity": "Connectivity",
+                "notification": "Notifications", "media_playback": "Media Playback", "search": "Searches",
+                "download": "Downloads", "security": "Security", "account": "Accounts", "system": "System"}
+EVENT_CATEGORIES = {"connectivity": "Network & Connectivity", "account": "Accounts & Credentials"}
+APP_EVENTS = {"search", "download"}   # split by app, as the LEAPPs list them with their app
+SERVICE_CAPITALS = {"sms", "mms", "rcs"}
+
+
+def load_categories(path: Path = CATEGORIES) -> dict[str, dict[str, str]]:
+    """lava_categories.toml as {section: {app name in lowercase: category}}."""
+    with open(path, "rb") as fh:
+        data = tomllib.load(fh)
+    return {section: {_fold(name): category for category, names in (data.get(section) or {}).items()
+                      for name in names} for section in ("app", "app_call", "app_contact")}
+
+
+def _fold(name: str) -> str:
+    return " ".join(name.split()).casefold()
+
+
+def _text(v) -> str | None:
+    return v.strip() if isinstance(v, str) and v.strip() else None
+
+
+def _most_common(c: Counter) -> str | None:
+    """Most frequent value; ties by the value itself, so the result does not depend on record order."""
+    return min(c.items(), key=lambda i: (-i[1], i[0]))[0] if c else None
+
+
+class Placement:
+    """Category and artifact name of every record (module docstring, rules 1 to 4). key() is fixed when the record is
+    read; the name is known only after all records, because it shows the most frequent spelling of the app."""
+
+    def __init__(self, categories: dict[str, dict[str, str]]):
+        self.categories = categories
+        self.spellings: dict[str, tuple[Counter, Counter, Counter]] = {}   # key -> app_name, service, app id
+        self.fixed: dict[str, tuple[str, str]] = {}                        # key -> (category, name) of rule 1
+        self.info: dict[str, tuple[str, str | None, str]] = {}             # key -> (category, label, source artifact)
+
+    def key(self, rtype: str, a: dict, prov: dict) -> str:
+        cat, art, module = prov.get("x-lava.category"), prov.get("x-lava.artifact"), prov.get("x-lava.module")
+        if _text(cat) and _text(art) and not (isinstance(module, str) and module.startswith("arca_")):
+            k = f"{rtype}|leapp|{cat}|{art}"        # rule 1: the LEAPP's own place and name
+            self.fixed.setdefault(k, (cat, art))
+            return k
+        label = self.label(rtype, a)
+        source = _text(a.get("source_artifact"))
+        event = a.get("category") if rtype == "event" else None
+        if rtype == "app_usage" or (rtype == "event" and event not in APP_EVENTS):   # rule 2
+            category = EVENT_CATEGORIES.get(event, TYPE_PLACE[rtype][0])
+            k = f"{rtype}|type|{category}|{label}"
+            self.info.setdefault(k, (category, label, None))
+            return k
+        names = (a.get("browser"),) if rtype == "web_visit" else (a.get("app_name"), a.get("service"))
+        name = next(filter(None, map(_text, names)), None)
+        app_id = None if name or rtype == "web_visit" else _text(a.get("app"))
+        app = f"name:{_fold(name)}" if name else (f"id:{_fold(app_id)}" if app_id else "")
+        if app:
+            category = self.category(rtype, a, _fold(name or app_id))
+            k = f"{rtype}|app|{category}|{label}|{app}"
+            if k not in self.spellings:
+                self.spellings[k] = (Counter(), Counter(), Counter())
+            names_c, services_c, ids_c = self.spellings[k]
+            if rtype != "web_visit" and _text(a.get("app_name")):
+                names_c[_text(a["app_name"])] += 1
+            elif name:
+                services_c[name] += 1
+            else:
+                ids_c[app_id] += 1
+            self.info.setdefault(k, (category, label, None))
+            return k
+        category = self.type_place(rtype, a)[0]
+        k = f"{rtype}|none|{category}|{label}|{source or ''}"
+        self.info.setdefault(k, (category, label, source))
+        return k
+
+    def type_place(self, rtype: str, a: dict) -> tuple[str, str]:
+        if rtype == "message" and str(a.get("service") or "").lower() == "email":
+            return EMAIL_PLACE
+        if rtype == "event":
+            return EVENT_CATEGORIES.get(a.get("category"), TYPE_PLACE["event"][0]), TYPE_PLACE["event"][1]
+        return TYPE_PLACE.get(rtype, TYPE_PLACE["other"])
+
+    def label(self, rtype: str, a: dict) -> str:
+        if rtype == "media":
+            return MEDIA_LABELS.get(a.get("media_kind"), "Media")
+        if rtype == "event":
+            return EVENT_LABELS.get(a.get("category"), "Events")
+        if rtype == "other":
+            return _text(a.get("source_artifact")) or "Other"
+        return self.type_place(rtype, a)[1]
+
+    def category(self, rtype: str, a: dict, app: str) -> str:
+        """Rule 3 (lava_categories.toml), else rule 4."""
+        for section in ({"call": ("app_call",), "contact": ("app_contact",)}.get(rtype, ()) + ("app",)):
+            if app in self.categories[section]:
+                return self.categories[section][app]
+        return self.type_place(rtype, a)[0]
+
+    def place(self, k: str) -> tuple[str, str]:
+        """(category, artifact name) of a key, after all records were read."""
+        if k in self.fixed:
+            return self.fixed[k]
+        category, label, source = self.info[k]
+        if k in self.spellings:
+            names_c, services_c, ids_c = self.spellings[k]
+            app = _most_common(names_c)
+            if app is None:
+                app = _most_common(services_c)
+                if app is not None and app.casefold() in SERVICE_CAPITALS:
+                    app = app.upper()
+            app = app or _most_common(ids_c)
+            return category, f"{app} - {label}"
+        rtype = k.split("|", 1)[0]
+        if source and rtype != "other" and k.split("|")[1] == "none":
+            return category, f"{label} ({source})"
+        return category, label
 
 
 def unix(utc: str | None):
@@ -135,7 +287,7 @@ def unix(utc: str | None):
 
 def pick_time(times: list) -> tuple:
     """(role, utc) of the time shown in LAVA: by TIME_PREFERENCE, else the first with a UTC value and a common role,
-    else the first with a UTC value (an `x-` role; a common role always wins, arca-spec 8.6)."""
+    else the first with a UTC value (an `x-` role; a common role always wins, arca-spec section 8)."""
     by_role = {t[0]: t[1] for t in times if t[1]}
     for role in TIME_PREFERENCE:
         if role in by_role:
@@ -149,7 +301,7 @@ def has_text(v) -> bool:
 
 class Conversations:
     """Derived conversation label per thread, the same on every row of the thread (column Conversation, the
-    conversationLabelColumn of the message artifacts). Only common fields are used (arca-spec 8.6): thread.id,
+    conversationLabelColumn of the message artifacts). Only common fields are used (arca-spec section 8): thread.id,
     thread.label and the parties of all messages of the thread; never x- fields or raw.
 
     Label: the thread label; else the names of all distinct parties of the thread that are not the owner, the
@@ -228,18 +380,25 @@ class LavaWriter:
                      "artifacts": OrderedDict(), "meta": {"modules": []}}
         self.media_items: set[str] = set()
 
-    def artifact(self, category: str, module: str, name: str, columns: list, data_views: dict | None = None,
-                 description: str = "") -> tuple[str, list[str]]:
-        table = sanitize_sql_name(name)
-        cols, column_map, object_columns = [], {}, {}
+    def create_table(self, table: str, columns: list) -> list[str]:
+        """Table with the sanitized column names; returns them."""
+        cols = []
+        for c in columns:
+            cname, ctype = (c if isinstance(c, tuple) else (c, None))
+            cols.append(f"{q(sanitize_sql_name(cname))} {SQL_TYPE.get(ctype, 'TEXT')}")
+        self.db.execute(f"CREATE TABLE {q(table)} ({', '.join(cols)})")
+        return [sanitize_sql_name(c[0] if isinstance(c, tuple) else c) for c in columns]
+
+    def artifact(self, category: str, module: str, name: str, table: str, columns: list,
+                 data_views: dict | None = None, description: str = "") -> None:
+        """The artifact's entry in _lava_data.lava for an existing table."""
+        column_map, object_columns = {}, {}
         for c in columns:
             cname, ctype = (c if isinstance(c, tuple) else (c, None))
             s = sanitize_sql_name(cname)
-            cols.append(f"{q(s)} {SQL_TYPE.get(ctype, 'TEXT')}")
             column_map[s] = cname
             if ctype:
                 object_columns[s] = ctype
-        self.db.execute(f"CREATE TABLE {q(table)} ({', '.join(cols)})")
         art = {"artifact_key": table, "name": name, "tablename": table, "module": module, "column_map": column_map}
         if object_columns:
             art["object_columns"] = [{"name": k, "type": v} for k, v in object_columns.items()]
@@ -256,22 +415,22 @@ class LavaWriter:
         mod["artifacts"].append({"artifact_key": table, "tablename": table, "name": name, "description": description,
                                  "author": NAME, "created_date": "", "last_updated_date": "", "notes": "",
                                  "category": category})
-        return table, list(column_map)
 
     def insert(self, table: str, ncols: int, rows: list) -> None:
         # Booleans as the text Python prints ("True"/"False"), as lavafuncs._python_text stores them.
         rows = [[("True" if v else "False") if isinstance(v, bool) else v for v in row] for row in rows]
         self.db.executemany(f"INSERT INTO {q(table)} VALUES ({','.join('?' * ncols)})", rows)
 
-    def finish(self, counts: dict[tuple[str, str], int]) -> None:
-        for category, arts in self.data["artifacts"].items():
+    def finish(self, counts: dict[str, int]) -> None:
+        """counts: rows per table."""
+        for arts in self.data["artifacts"].values():
             for art in arts:
-                art["record_count"] = counts.get((category, art["tablename"]), 0)
+                art["record_count"] = counts.get(art["tablename"], 0)
         for module in sorted({a["module"] for arts in self.data["artifacts"].values() for a in arts}):
             self.data["modules"].append({"module_name": module, "module_status": "Complete"})
         self.data["artifacts"] = OrderedDict(sorted(self.data["artifacts"].items()))
         for category in self.data["artifacts"]:
-            self.data["artifacts"][category].sort(key=lambda a: a["name"])
+            self.data["artifacts"][category].sort(key=lambda a: (a["name"], a["tablename"]))
         self.data["processing_status"] = "Complete"
         self.data["parser_info"]["end_timestamp"] = int(time.time())
         (self.out / "_lava_data.lava").write_text(json.dumps(self.data, indent=4), encoding="utf-8")
@@ -349,13 +508,20 @@ class FileNames:
                 batch = []
         self.db.executemany("INSERT INTO n(sha256, path, name, mime, created, modified) VALUES (?,?,?,?,?,?)", batch)
         self.db.execute("CREATE INDEX n_sha ON n(sha256)")
+        self.db.execute("CREATE TABLE ref (sha256 TEXT PRIMARY KEY)")   # files that exported records refer to
 
     def first(self, sha: str):
         return self.db.execute("SELECT name, path, mime, created, modified FROM n WHERE sha256=? ORDER BY seq LIMIT 1",
                                (sha,)).fetchone()
 
-    def all_paths(self):
-        return self.db.execute("SELECT coalesce(path, name), sha256 FROM n ORDER BY seq")
+    def referenced(self, shas) -> None:
+        """Remember files that an exported record refers to."""
+        self.db.executemany("INSERT OR IGNORE INTO ref VALUES (?)", ((s,) for s in shas if s))
+
+    def paths(self, only_referenced: bool):
+        """(path or name, sha256) of every file name, or only of the files exported records refer to."""
+        where = " WHERE sha256 IN (SELECT sha256 FROM ref)" if only_referenced else ""
+        return self.db.execute(f"SELECT coalesce(path, name), sha256 FROM n{where} ORDER BY seq")
 
     def close(self):
         self.db.close()
@@ -367,9 +533,10 @@ def flat(rec: dict, pkg: "ArcaPackage") -> dict:
     prov = rec.get("provenance") or {}
     dev_id = rec.get("device_id") or pkg.only_device.get(rec.get("run_id"))
     dev = pkg.devices.get(dev_id) or {}
-    return {"record_id": rec["record_id"], "run_id": rec.get("run_id"), "device_id": dev_id,
-            "device": (f"{dev.get('label')} ({dev_id})" if dev.get("label") else dev_id), "text": rec.get("text"), "attrs": rec.get("attrs") or {},
-            "raw": rec.get("raw"), "tool": prov.get("tool"),
+    return {"record_id": rec["record_id"], "type": rec.get("type"), "run_id": rec.get("run_id"), "device_id": dev_id,
+            "device": (f"{dev.get('label')} ({dev_id})" if dev.get("label") else dev_id), "text": rec.get("text"),
+            "attrs": rec.get("attrs") or {}, "raw": rec.get("raw"), "tool": prov.get("tool"),
+            "lava": {k: v for k, v in prov.items() if k.startswith("x-lava.")},   # same-tool exception, rule 1
             "locator": rec.get("locator"),
             "parties": [(p.get("role"), p.get("value"), p.get("display_name"), p.get("is_self"), p.get("kind"),
                          p.get("value_norm")) for p in rec.get("parties") or ()],
@@ -378,36 +545,39 @@ def flat(rec: dict, pkg: "ArcaPackage") -> dict:
             "missing_files": rec.get("missing_files") or []}
 
 
-def export(pkg_path: Path, out: Path, types=ALL_TYPES, media: bool = True,
+def app_shown(a: dict) -> str | None:
+    """The app of a record as one cell: display name, else service, else package id."""
+    return next(filter(None, map(_text, (a.get("app_name"), a.get("service"), a.get("app")))), None)
+
+
+def export(pkg_path: Path, out: Path, sel: selection.Selection | None = None, media: bool = True,
            file_list: bool = True, progress=print, operator: str | None = None, target_description: str | None = None,
-           journal_writer: str | None = None) -> dict:
+           journal_writer: str | None = None, categories: Path = CATEGORIES) -> dict:
     t0 = time.time()
+    sel = sel or selection.Selection()
     pkg = ArcaPackage(pkg_path)
     lw = LavaWriter(out, str(pkg_path))
     names = FileNames(out / ".arca-file-names.sqlite", pkg.file_names())
     trail = ExportTrail(names.db)   # what is exported, for the receipt (spec 7)
     lw.data["case_data"] = {"ARCA package": pkg.manifest.get("title"), "ARCA package id": pkg.manifest.get("package_id")}
-    counts: dict[tuple[str, str], int] = {}
-    tables: dict[str, tuple[str, list[str], str]] = {}
+    placement = Placement(load_categories(categories))
+    counts: dict[str, int] = {}                             # artifact key -> rows
+    tables: dict[str, tuple[str, list[str], list]] = {}    # artifact key -> (table, column names, columns)
     stats = {"media_files": 0, "media_bytes": 0}
-    category_of = {"message": "Messages", "call": "Call Logs", "contact": "Contacts", "location": "Locations",
-                   "web_visit": "Web History", "app_usage": "App Usage", "other": "Other (ARCA)"}
 
-    def table_for(rtype: str, key: str, title: str, columns: list, views=None):
-        k = f"{rtype}:{key}"
+    def table_for(k: str, columns: list) -> str:
         if k not in tables:
-            name = title
-            t, cols = lw.artifact(category_of[rtype], f"arca_{rtype}", name, columns + PROVENANCE_COLS, views,
-                                  f"ARCA records of type {rtype}" + (f" ({key})" if key else ""))
-            tables[k] = (t, cols, category_of[rtype])
-        return tables[k]
+            t = f"_arca_artifact_{len(tables):05d}"   # renamed at the end, when the artifact name is known
+            cols = columns + PROVENANCE_COLS
+            tables[k] = (t, lw.create_table(t, cols), cols)
+        return k
 
-    def media_cell(r: dict, artifact_name: str, rtype: str):
+    def media_cell(r: dict, k: str):
         """LAVA media cell for all files of a record: one reference id, or a JSON list of ids."""
-        refs = [x for x in (media_ref(sha, artifact_name, f"arca_{rtype}") for sha, _role in r["files"]) if x]
+        refs = [x for x in (media_ref(sha, k, f"arca_{r['type']}") for sha, _role in r["files"]) if x]
         return (refs[0] if len(refs) == 1 else json.dumps(refs)) if refs else None
 
-    def media_ref(sha: str, artifact_name: str, module: str = "arca_message") -> str | None:
+    def media_ref(sha: str, k: str, module: str) -> str | None:
         if not media:
             return None
         name, src_path, mime, created, modified = names.first(sha) or (sha, None, None, None, None)
@@ -434,21 +604,22 @@ def export(pkg_path: Path, out: Path, types=ALL_TYPES, media: bool = True,
             lw.media_items.add(media_id)
             stats["media_files"] += 1
         trail.file(sha)
-        ref = hashlib.sha1(f"{media_id}-{artifact_name}-{name}".encode()).hexdigest()
+        ref = hashlib.sha1(f"{media_id}-{k}-{name}".encode()).hexdigest()
         lw.db.execute("INSERT OR IGNORE INTO _lava_media_references VALUES (?,?,?,?,?)",
-                      (ref, media_id, module, artifact_name, name))
+                      (ref, media_id, module, k, name))   # artifact_name: the key until the name is known
         return ref
 
     def prov(r):
-        return [missing_text(r["missing_files"]), r["device"], r["tool"], r["locator"], r["record_id"]]
+        return [missing_text(r["missing_files"]), r["device"], r["tool"], r["attrs"].get("source_artifact"),
+                r["locator"], r["record_id"]]
 
     buffers: dict[str, list] = {}
     conversations = Conversations()
 
     def add(k: str, row: list):
-        t, cols, cat = tables[k]
+        t, cols, _ = tables[k]
         buffers.setdefault(k, []).append(row)
-        counts[(cat, t)] = counts.get((cat, t), 0) + 1
+        counts[k] = counts.get(k, 0) + 1
         if len(buffers[k]) >= 5000:
             lw.insert(t, len(cols), buffers.pop(k))
 
@@ -456,13 +627,9 @@ def export(pkg_path: Path, out: Path, types=ALL_TYPES, media: bool = True,
         x = {k: v for k, v in a.items() if k.startswith("x-")}
         return json.dumps(x, ensure_ascii=False) if x else None
 
-    def do_message(r):
+    def do_message(r, k):
         a = r["attrs"]
-        # one artifact per service; without a service (e.g. from LAVA) one per source artifact
-        service = a.get("service") or a.get("source_artifact") or "unknown"
-        k = f"message:{service}"
-        name = f"ARCA Messages - {service}"
-        table_for("message", service, name, MESSAGE_COLS, {"conversation": CONVERSATION_VIEW})
+        table_for(k, MESSAGE_COLS)
         role, utc = pick_time(r["times"])
         read = next((u for ro, u in r["times"] if ro == "read"), None)
         frm = next((p for p in r["parties"] if p[0] == "from"), None)
@@ -472,92 +639,122 @@ def export(pkg_path: Path, out: Path, types=ALL_TYPES, media: bool = True,
         add(k, [unix(utc), role, a.get("direction"), frm[1] if frm else None, frm[2] if frm else None,
                 ", ".join(to) or None, ", ".join(cc) or None, ", ".join(bcc) or None, a.get("subject"),
                 r["text"], thread.get("id"), thread.get("label"), None, a.get("status"),
-                unix(read), a.get("deleted"), media_cell(r, name, "message"), a.get("service")] + prov(r))
+                unix(read), a.get("deleted"), media_cell(r, k), a.get("service"), a.get("app_name")] + prov(r))
 
-    def do_call(r):
+    def do_call(r, k):
         a = r["attrs"]
-        table_for("call", "", "ARCA Calls", CALL_COLS)
+        table_for(k, CALL_COLS)
         role, utc = pick_time(r["times"])
         other = next((p for p in r["parties"] if not p[3]), None) or (r["parties"][0] if r["parties"] else None)
-        add("call:", [unix(utc), role, a.get("direction"), other[1] if other else None, other[2] if other else None,
-                      hms(a.get("duration_s")), a.get("status"), a.get("media"), a.get("service"),
-                      a.get("deleted"), r["text"], media_cell(r, "ARCA Calls", "call")] + prov(r))
+        add(k, [unix(utc), role, a.get("direction"), other[1] if other else None, other[2] if other else None,
+                hms(a.get("duration_s")), a.get("status"), a.get("media"), a.get("service"), a.get("app_name"),
+                a.get("deleted"), r["text"], media_cell(r, k)] + prov(r))
 
-    def do_contact(r):
+    def do_contact(r, k):
         a = r["attrs"]
-        table_for("contact", "", "ARCA Contacts", CONTACT_COLS)
+        table_for(k, CONTACT_COLS)
         times = {ro: u for ro, u in r["times"]}
         ids = lambda kinds: ", ".join(p[1] for p in r["parties"] if p[0] == "contact" and p[4] in kinds) or None
-        add("contact:", [a.get("name"), ids({"phone"}), ids({"email"}), ids({"user_id", "handle", "name", "other"}),
-                         unix(times.get("created")), unix(times.get("modified")), a.get("account"),
-                         a.get("deleted"), media_cell(r, "ARCA Contacts", "contact")] + prov(r))
+        add(k, [a.get("name"), ids({"phone"}), ids({"email"}), ids({"user_id", "handle", "name", "other"}),
+                unix(times.get("created")), unix(times.get("modified")), a.get("account"),
+                a.get("deleted"), media_cell(r, k)] + prov(r))
 
-    def do_location(r):
+    def do_location(r, k):
         a = r["attrs"]
-        table_for("location", "", "ARCA Locations", LOCATION_COLS)
+        table_for(k, LOCATION_COLS)
         role, utc = pick_time(r["times"])
-        add("location:", [unix(utc), role, a.get("latitude"), a.get("longitude"), a.get("label"), a.get("deleted"),
-                          json.dumps({k: v for k, v in a.items() if k.startswith("x-")}, ensure_ascii=False),
-                          media_cell(r, "ARCA Locations", "location")] + prov(r))
+        add(k, [unix(utc), role, a.get("latitude"), a.get("longitude"), a.get("label"), a.get("deleted"),
+                json.dumps({k_: v for k_, v in a.items() if k_.startswith("x-")}, ensure_ascii=False),
+                media_cell(r, k)] + prov(r))
 
-    def do_web(r):
+    def do_web(r, k):
         a = r["attrs"]
-        table_for("web_visit", "", "ARCA Web History", WEB_COLS)
+        table_for(k, WEB_COLS)
         role, utc = pick_time(r["times"])
-        add("web_visit:", [unix(utc), role, a.get("url"), a.get("title"), a.get("scope"), a.get("browser"),
-                           a.get("visit_count"), a.get("typed_count"), a.get("typed"), a.get("hidden"),
-                           a.get("transition"), a.get("duration_s"), a.get("from_url"), a.get("deleted"),
-                           x_attrs(a), media_cell(r, "ARCA Web History", "web_visit")] + prov(r))
+        add(k, [unix(utc), role, a.get("url"), a.get("title"), a.get("scope"), a.get("browser"),
+                a.get("visit_count"), a.get("typed_count"), a.get("typed"), a.get("hidden"),
+                a.get("transition"), a.get("duration_s"), a.get("from_url"), a.get("deleted"),
+                x_attrs(a), media_cell(r, k)] + prov(r))
 
-    def do_app_usage(r):
+    def do_app_usage(r, k):
         a = r["attrs"]
-        table_for("app_usage", "", "ARCA App Usage", APP_USAGE_COLS)
+        table_for(k, APP_USAGE_COLS)
         role, utc = pick_time(r["times"])
-        add("app_usage:", [unix(utc), role, a.get("app"), a.get("app_name"), a.get("activity"),
-                           a.get("activity_as_stored"), a.get("duration_s"), a.get("launch_count"), a.get("period"),
-                           a.get("component"), a.get("user"), a.get("deleted"), x_attrs(a),
-                           media_cell(r, "ARCA App Usage", "app_usage")] + prov(r))
+        add(k, [unix(utc), role, a.get("app"), a.get("app_name"), a.get("activity"),
+                a.get("activity_as_stored"), a.get("duration_s"), a.get("launch_count"), a.get("period"),
+                a.get("component"), a.get("user"), a.get("deleted"), x_attrs(a), media_cell(r, k)] + prov(r))
 
-    def do_other(r):
-        """Records of type other, and of every type without its own table (one artifact per source artifact)."""
+    def do_other(r, k):
+        """Records of type other, and of every type without a layout of its own."""
         a = r["attrs"]
-        src = a.get("source_artifact") or r["type"]
-        table_for("other", src, f"ARCA {src}", OTHER_COLS)
+        table_for(k, OTHER_COLS)
         role, utc = pick_time(r["times"])
         parties = "\n".join(f"{p[0]}: {p[1]}" + (f" ({p[2]})" if p[2] else "") for p in r["parties"]) or None
-        add(f"other:{src}", [unix(utc), role, json.dumps(r["times"], ensure_ascii=False), r["text"], parties,
-                             json.dumps(a, ensure_ascii=False),
-                             json.dumps(r["raw"], ensure_ascii=False, sort_keys=True),
-                             media_cell(r, f"ARCA {src}", "other")] + prov(r))
+        add(k, [unix(utc), role, app_shown(a), json.dumps(r["times"], ensure_ascii=False), r["text"], parties,
+                json.dumps(a, ensure_ascii=False), json.dumps(r["raw"], ensure_ascii=False, sort_keys=True),
+                media_cell(r, k)] + prov(r))
 
     handlers = {"message": do_message, "call": do_call, "contact": do_contact, "location": do_location,
                 "web_visit": do_web, "app_usage": do_app_usage, "other": do_other,
                 "media": do_other, "event": do_other, "log_entry": do_other, "finding": do_other}
-    handlers = {t: h for t, h in handlers.items() if t in types}
     skipped: dict[str, int] = {}
     for rec in pkg.records():   # one pass over all containers
+        if not sel.matches(rec):
+            continue
         h = handlers.get(rec.get("type"))
         if h is None:
             skipped[rec.get("type")] = skipped.get(rec.get("type"), 0) + 1
             continue
         fr = flat(rec, pkg)
         trail.record(fr)
-        h(fr)
+        names.referenced(sha for sha, _role in fr["files"])
+        h(fr, placement.key(fr["type"], fr["attrs"], fr["lava"]))
     for k, rows in buffers.items():
         t, cols, _ = tables[k]
         lw.insert(t, len(cols), rows)
     conversations.write(lw.db, tables)
-    if file_list:   # every stored file name of the package, as the LEAPPs list the files they found
-        lw.db.executemany("INSERT INTO _file_path_list(file_path, sha256, kind) VALUES (?,?,'file')", names.all_paths())
-    lw.finish(counts)
+    final_tables = name_artifacts(lw, placement, tables)
+    if file_list:   # stored file names, as the LEAPPs list the files they found; with a selection only exported ones
+        lw.db.executemany("INSERT INTO _file_path_list(file_path, sha256, kind) VALUES (?,?,'file')",
+                          names.paths(only_referenced=sel.active))
+    lw.finish({final_tables[k]: n for k, n in counts.items()})
+    criteria = dict(sel.criteria() or {}, media=media)
     receipt = write_receipt(pkg, out, trail, operator=operator, target_description=target_description,
-                            criteria={"types": list(types), "media": media})
+                            criteria=criteria)
     names.close()
     if journal_writer:
         append_export_event(pkg_path, journal_writer, operator or "unknown", receipt)
     stats.update(rows=sum(counts.values()), artifacts=len(tables), skipped_types=skipped,
-                 receipt_id=receipt["receipt_id"], total_s=round(time.time() - t0, 1))
+                 selection=sel.report(), receipt_id=receipt["receipt_id"], total_s=round(time.time() - t0, 1))
     return stats
+
+
+def name_artifacts(lw: "LavaWriter", placement: Placement, tables: dict) -> dict[str, str]:
+    """Final artifact names, categories and table names once all records are read; returns key -> table name.
+    Table names come from the artifact name (sanitize_sql_name); where two artifacts would get the same table, the later
+    one (by category, name and key) gets a number."""
+    placed = sorted((*placement.place(k), k) for k in tables)
+    used = {t for t, _, _ in tables.values()}
+    final: dict[str, str] = {}
+    taken: set[str] = set()
+    for category, name, k in placed:
+        base = sanitize_sql_name(name) or "artifact"
+        table, n = base, 1
+        while table in taken or (table in used and table != tables[k][0]):
+            n += 1
+            table = f"{base}_{n}"
+        taken.add(table)
+        final[k] = table
+        tmp, _cols, columns = tables[k]
+        lw.db.execute(f"ALTER TABLE {q(tmp)} RENAME TO {q(table)}")
+        lw.db.execute("UPDATE _lava_media_references SET artifact_name = ? WHERE artifact_name = ?", (name, k))
+        rtype = k.split("|", 1)[0]
+        lw.artifact(category, f"arca_{rtype}", name, table, columns,
+                    {"conversation": CONVERSATION_VIEW} if rtype == "message" else None,
+                    f"ARCA records of type {rtype}, exported from an ARCA package by {NAME}; not the output of a "
+                    f"LEAPP module. Source artifact and tool of every row are in the columns Source Artifact and "
+                    f"Source Tool.")
+    return final
 
 
 RECEIPT_NAME, RECORD_LIST_NAME = "arca-export-receipt.json", "arca-export-records.txt"
@@ -668,9 +865,7 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="ARCA package -> LAVA output folder")
     ap.add_argument("package", type=Path)
     ap.add_argument("out", type=Path)
-    ap.add_argument("--types", default=",".join(ALL_TYPES),
-                    help="record types to export; types without their own table go to one artifact per source "
-                         "artifact, like other")
+    selection.add_arguments(ap)
     ap.add_argument("--no-media", action="store_true")
     ap.add_argument("--no-file-list", action="store_true")
     ap.add_argument("--operator", help="who exports; goes into the export receipt")
@@ -678,10 +873,17 @@ def main(argv=None) -> int:
     ap.add_argument("--journal-writer", metavar="WRITER_ID",
                     help="also append an export.done event with the receipt to journal/<WRITER_ID>.jsonl of the package")
     a = ap.parse_args(argv)
-    print(json.dumps(export(a.package, a.out, tuple(a.types.split(",")), not a.no_media, not a.no_file_list,
-                            operator=a.operator, target_description=a.target_description,
-                            journal_writer=a.journal_writer), indent=2))
-    return 0
+    try:
+        sel = selection.Selection.from_args(a)
+    except (ValueError, OSError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+    stats = export(a.package, a.out, sel, not a.no_media, not a.no_file_list, operator=a.operator,
+                   target_description=a.target_description, journal_writer=a.journal_writer)
+    print(json.dumps(stats, indent=2))
+    for line in sel.report():
+        print(line, file=sys.stderr)
+    return 1 if sel.not_found() else 0
 
 
 if __name__ == "__main__":

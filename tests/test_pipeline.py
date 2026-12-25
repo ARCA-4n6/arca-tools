@@ -17,6 +17,13 @@ def make_ufdr(path: Path, *extra: str) -> None:
                    capture_output=True)
 
 
+def lava_tables(lava: Path, module: str | None = None, name: str | None = None) -> list[str]:
+    """Tables of a LAVA export by module (arca_<type>) and/or artifact name."""
+    meta = json.loads((lava / "_lava_data.lava").read_text())
+    return [a["tablename"] for arts in meta["artifacts"].values() for a in arts
+            if (module is None or a["module"] == module) and (name is None or a["name"] == name)]
+
+
 def records(pkg: Path) -> list[dict]:
     out = []
     for seg in sorted((pkg / "containers").glob("*.zip")):
@@ -94,7 +101,8 @@ def test_ufdr_is_one_device(arca_spec, tmp_path):
     lava = tmp_path / "lava"
     export(out, lava, progress=lambda m: None)
     db = sqlite3.connect(lava / "_lava_artifacts.db")
-    assert {d for (d,) in db.execute("SELECT device FROM arca_contacts")} == {f"{devices[0]['label']} (dev-01)"}
+    shown = {d for t in lava_tables(lava, "arca_contact") for (d,) in db.execute(f'SELECT device FROM "{t}"')}
+    assert shown == {f"{devices[0]['label']} (dev-01)"}
 
 
 def test_device_without_identifiers_and_case_info(arca_spec, tmp_path):
@@ -155,7 +163,8 @@ def test_incomplete_items_keep_their_type(arca_spec, tmp_path):
     lava = tmp_path / "lava"
     export(out, lava, progress=lambda m: None)
     db = sqlite3.connect(lava / "_lava_artifacts.db")
-    shown = [r[0] for r in db.execute('SELECT missing_files FROM "arca_messages_whatsapp" WHERE missing_files IS NOT NULL')]
+    [table] = lava_tables(lava, name="WhatsApp - Messages")
+    shown = [r[0] for r in db.execute(f'SELECT missing_files FROM "{table}" WHERE missing_files IS NOT NULL')]
     assert len(shown) == 2 and any("missing.jpg" in s for s in shown)
 
 

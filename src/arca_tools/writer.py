@@ -8,7 +8,9 @@ rejected.jsonl; conformance is checked separately with arca-validate), deduplica
 ZIP64 segments of at most `segment_limit` bytes (spec 4 rule 3), optionally writes the position index
 index.sqlite (spec 5.1: where each record line and each stored file is) and finally the manifest with the
 hash-chained run entry, which lists the devices (spec 3). Records and file names name their device in
-device_id; the writer checks it against the devices (spec 8.5).
+device_id; the writer checks it against the devices (spec 8.5). If the importer took only a part of its input, it
+passes its arca_tools.selection.Selection as `selection`: at commit its criteria() go into the run entry (spec 3) and
+its report() into the log. Without a selection, or with one that restricts nothing, the run entry has no selection.
 
 Usage:
     with PackageWriter(out, schemas_dir, title=..., plugin=..., tool=..., host=..., inputs=[...],
@@ -119,7 +121,7 @@ class PackageWriter:
     def __init__(self, out: Path, schemas_dir: Path, *, title: str, plugin: dict, tool: dict, host: dict,
                  inputs: list[dict], devices: list[dict], operator: str | None = None,
                  validate: bool = False, segment_limit: int = DEFAULT_SEGMENT_LIMIT, index: bool = True,
-                 workers: int = 0):
+                 workers: int = 0, selection=None):
         out = Path(out)
         if out.exists():
             raise FileExistsError(f"{out} exists; ARCA packages are never overwritten")
@@ -129,6 +131,7 @@ class PackageWriter:
         for d in devices:
             self.add_device(d)
         self.operator, self.segment_limit, self.index = operator, segment_limit, index
+        self.selection = selection   # arca_tools.selection.Selection or None; its criteria go into the run entry
         self.run_id, self.package_id = uuid7(), uuid7()
         self.started = utc_now()
         self.default_source = inputs[0]["sha256"]
@@ -353,11 +356,15 @@ class PackageWriter:
         for fh in (self.names_fh, self.rejected_fh):
             fh.close()
         self.log("info", f"{self.n_records} records, {self.n_files} files, {self.n_rejected} rejected", 1)
+        criteria = self.selection.criteria() if self.selection is not None else None
+        for line in (self.selection.report() if self.selection is not None else ()):
+            self.log("warning" if line.startswith("WARNING") else "info", line)
         self.log_fh.close()
         entry = {"run_id": self.run_id, "kind": "import", "plugin": self.plugin, "tool": self.tool, "host": self.host,
                  "started_utc": self.started, "finished_utc": utc_now(), "operator": self.operator,
                  "devices": self.devices,
                  "inputs": self.inputs,
+                 **({"selection": criteria} if criteria else {}),
                  "counts": {"records": self.n_records, "files": self.n_files, "rejected": self.n_rejected},
                  "prev_hash": None}
         # Records and metadata go into the last segment; every segment gets run.json (spec 4).

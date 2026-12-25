@@ -35,11 +35,13 @@ python -m venv .venv && . .venv/bin/activate          # Windows: .venv\Scripts\a
 pip install -r <arca-spec>/requirements.txt <arca-spec>
 pip install -e . -r requirements-dev.txt
 arca-import-ufdr case.ufdr case.arca --schemas <arca-spec>/schemas/0.1 [--validate] [--no-index] [--workers N]
-                 [--files all|referenced] [--source auto|db|xml] [--temp-dir DIR]
+                 [--files all|referenced] [--source auto|db|xml] [--temp-dir DIR] [selection]
 arca-import-lava <LAVA folder> case.arca --schemas <arca-spec>/schemas/0.1 [--validate] [--no-index]
-                 [--files all|referenced] [--device-label TEXT] [--evidence-ref REF]
+                 [--files all|referenced] [--device-label TEXT] [--evidence-ref REF] [selection]
 arca-validate --full --schemas <arca-spec>/schemas case.arca
-arca-export-lava case.arca case_lava [--operator NAME] [--journal-writer WRITER_ID] [--types ...]
+arca-list case.arca [selection]
+arca-export-lava case.arca case_lava [--operator NAME] [--journal-writer WRITER_ID] [--no-media] [selection]
+    selection: [--types TYPE,TYPE] [--app NAME]... [--artifact NAME]... [--app-aliases FILE]
 ARCA_SPEC=<arca-spec> python -m pytest
 ```
 
@@ -62,6 +64,45 @@ Every LAVA export writes an export receipt (arca-spec section 7) into the output
 from, operator, time and the SHA-256 of every output file, plus `arca-export-records.txt` with the exported record
 ids. `--journal-writer WRITER_ID` also appends the receipt as an `export.done` event to the package journal, the
 only part of a package that may change after creation. A case management system can read the receipt as it is.
+
+## Selecting by type and app
+
+All importers and exporters take the same options and use one module for them (`src/arca_tools/selection.py`):
+
+| Option | Meaning |
+| --- | --- |
+| `--types message,call` | record types |
+| `--app NAME` | app by display name, package id or short name; repeatable |
+| `--artifact NAME` | the source tool's artifact name, e.g. `SMS Messages`; repeatable |
+| `--app-aliases FILE` | TOML file instead of the shipped `app_aliases.toml` |
+
+They combine as type AND (app OR artifact). Without them everything is taken, as before. Example: only the messages
+of Facebook Messenger, for a tool that should see nothing else.
+
+```
+arca-list case.arca --types message                       # what can be selected: type, app names, artifact, count
+arca-export-lava case.arca messenger_lava --types message --app messenger
+```
+
+**Recommended:** import everything once, then export only what is needed. The package stays complete, the
+selection is stated in the export receipt (`selection.criteria`), and another selection needs no new import. An
+import with a selection (same options on `arca-import-ufdr` and `arca-import-lava`) gives the same record ids, but
+the package is incomplete for good: its run entry states the selection (arca-spec section 3) and `arca-validate`
+reports it as `run.partial`. Use it only when the full package does not fit.
+
+Rules:
+
+- App names are compared as whole names, ignoring case; `messenger` does not hit Session Messenger. Tools name an
+  app differently (package id, display name, artifact name); `app_aliases.toml` maps a short name to all of them,
+  e.g. `messenger` to `com.facebook.orca`, `Facebook Messenger` and the ALEAPP artifacts `Facebook Messenger - ...`.
+- The app of a record is what the importer put into `attrs.app`, `app_name`, `service` or `browser`; `x-` fields of
+  a tool are never read. A record that states no app is left out and counted, never guessed; the report lists
+  the artifacts of such records, and `--artifact` takes them in.
+- Only the files that the records taken refer to are stored or exported, with their file names; with a selection
+  `--files` of the importers has no effect, and the LAVA table `_file_path_list` lists only those names.
+- Every run shows the selection report on the console (imports also in the log): records taken, left out, left out
+  for naming no app. A requested app or artifact that finds nothing is named with similar names from the data, and
+  the tool exits with code 1 after writing, so that an empty result does not read as "no messages exist".
 
 ## UFDR: two sources
 
@@ -249,6 +290,15 @@ The UFDR rules and their reasons are in the docstring of `src/arca_tools/importe
   their own, related files no longer leak into a file's metadata, and the database route links messages by
   `Chats.PaId` and reads file path and media attributes. Locators and record ids do not change; the records of the
   same input do.
+- App (plugin version 0.5.0): `app_name` = `Source` as stored for the model types whose `Source` names an app
+  (checked per model type on a real UFDR: chats, messages, e-mails, calls, contacts, searches, downloads, web
+  history, and `other` models such as cookies or autofill). Where `Source` names a log or a database (usage logs,
+  device events, connectivity) or, within one model type, sometimes an app and sometimes a log (locations,
+  notifications, journeys, passwords, user accounts), `app_name` stays null and `Source` stays in `x-ufed.source`.
+  `ApplicationUsage` takes `app_name` from `Name`; media take it from the file's `decodedApplication`, the app whose
+  data folder holds the file. A package id goes to `app` only from a field that states one (`Identifier` of the
+  usage models); none is derived from a name. `source_artifact` is the plain model type (`Call`, `Chat`,
+  `tagged file`). Locators and record ids do not change.
 - Every model is kept complete in `raw`. Values as stored are kept as `x-ufed.*`.
 - Tagged files are stored byte-identical under their SHA-256, with original path, file system times, deleted
   flag and MD5 as reported.
@@ -264,17 +314,35 @@ translations and transcripts); see "UFDR: two sources".
 
 ## LAVA export
 
-LAVA structure is taken from ALEAPP `scripts/lavafuncs.py` / `ilapfuncs.py` (commit 760b7a2). There is one
-artifact per record type (message, call, contact, location, web_visit, app_usage), messages split by service (or
-by source artifact without a service), with a conversation view; e-mail (service `email`) is thus an artifact of its
-own, with columns for subject, Cc and Bcc. `other` and the remaining types, such as `event`, get one artifact per
-source artifact, with the main time, all times, text, parties and attributes. Every row carries the tool, the locator, the ARCA record id and a Media column with the files
-of its record. Booleans are written as `True`/`False`, the way lavafuncs stores them. Media go under
+LAVA structure is taken from ALEAPP `scripts/lavafuncs.py` / `ilapfuncs.py` (commit 760b7a2). Messages, calls,
+contacts, locations, web history and app usage have tables of their own layout, messages with a conversation view
+and columns for subject, Cc and Bcc; media, events, log entries, findings and `other` get the main time, the app, all
+times, text, parties and attributes. Every row carries the tool, the source artifact, the locator, the ARCA record id
+and a Media column with the files of its record. Message and call tables show `app_name` next to the service.
+
+**Where an artifact appears, and under which name, follows the LEAPPs** (ALEAPP commit 4de5059, iLEAPP commit
+78b8b6e): the category belongs to the app, so calls and contacts of WhatsApp are in Messaging, and app artifacts are
+named `<App> - <what>`, e.g. `WhatsApp - Calls`. First match wins:
+
+1. Records that came from a LEAPP keep their original category and artifact name (the same-tool exception of
+   arca-spec section 8, from `x-lava.category` and `x-lava.artifact` of the provenance; without them, rules 2 to 4).
+2. App usage and the system's events (notifications, connectivity, device state, power, ...) go by type into Device
+   Activity, Network & Connectivity or Accounts & Credentials, one artifact per kind with the app in a column, as the
+   LEAPPs keep usage stats and the notification history of all apps together. Searches and downloads are split by
+   app.
+3. Apps listed in `src/arca_tools/exporters/lava_categories.toml` (taken from the LEAPP sources) go to their category.
+4. Everything else by type: Messaging, Email, Calls & Contacts, Locations & Maps, Browsers, Photos & Media, Device
+   Activity, Logs & Diagnostics, Other.
+
+Without an app the name is `<Label> (<source artifact>)`, e.g. `Locations (Location)`. Names that differ only in case
+are one artifact; SMS, MMS and RCS are written in capitals; a package id is never merged with a display name. The
+module stays `arca_<type>` and its description says that these are ARCA records, so that nobody takes them for the
+output of a LEAPP module. Booleans are written as `True`/`False`, the way lavafuncs stores them. Media go under
 `media/<sha1><ext>`, with `_lava_media_items` and `_lava_media_references` filled in.
 
 The conversation name LAVA shows (`conversationLabelColumn`) is the column `Conversation`. It is **derived** by the
 exporter, not taken from the source: most chats have no name (real UFDR, 2026-12-24: 16 of 271 chats). It is
-the same on every row of a thread and built from common fields only (arca-spec 8.6), never from `x-` fields or `raw`:
+the same on every row of a thread and built from common fields only (arca-spec section 8), never from `x-` fields or `raw`:
 
 1. the thread label (`thread.label`), if there is one;
 2. else the names of all distinct parties of all messages of the thread that are not the owner, the name before

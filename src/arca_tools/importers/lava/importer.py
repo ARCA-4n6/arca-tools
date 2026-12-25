@@ -4,6 +4,7 @@
 Usage: arca-import-lava <lava folder> <out.arca> --schemas <arca-spec>/schemas/0.1
                         [--files all|referenced] [--validate] [--no-index] [--workers N]
                         [--title TEXT] [--operator NAME] [--device-id ID] [--device-label TEXT] [--evidence-ref REF]
+                        [--types TYPE,TYPE] [--app NAME] [--artifact NAME] [--app-aliases FILE]
 
 A LAVA folder is the output of one LEAPP run over one input, so it is one device. The LEAPP writes no device
 identifiers into LAVA; the device label defaults to the LEAPP and the name of its input. Non-empty case data of the
@@ -13,6 +14,14 @@ The folder is only read: _lava_artifacts.db is opened with mode=ro&immutable=1 a
 lies next to it (its rows would be missing). Rows are streamed table by table, so memory stays flat. Media files
 are stored byte-identical under their SHA-256 with one files.jsonl line per media item; with --files referenced only
 media that a record refers to are stored. The mapping is documented in arca_tools.importers.lava.mapping.
+
+Selection (arca_tools.selection, type AND (app OR artifact)): every record is decided once, after
+importers.common.checked(); only media of the records taken are stored, with their files.jsonl lines, and --files has
+no effect. Each row is first mapped with a resolver that stores nothing; a taken record gets its files afterwards. An
+artifact whose rows cannot give a selected type (mapping.possible_types) is not mapped at all; its records are counted
+without mapping (one per row, one per group of MMS part rows), so records_left_out stays exact. The run entry gets the
+selection (spec 3), the report goes to the console and the log, and a requested app or artifact that finds nothing
+gives exit code 1.
 """
 from __future__ import annotations
 
@@ -25,13 +34,15 @@ import sys
 import time
 from pathlib import Path
 
+from arca_tools import selection
 from arca_tools.importers.common import checked
-from arca_tools.importers.lava.mapping import PLUGIN, Artifact, Mapper, part_key, tstamp
+from arca_tools.importers.lava.mapping import PLUGIN, Artifact, Mapper, part_key, possible_types, tstamp
 from arca_tools.writer import PackageWriter, sha256_file
 
 HOST = {"name": "lava-importer (standalone host)", "version": "0.1.0"}
 DB_NAME, META_NAME = "_lava_artifacts.db", "_lava_data.lava"
 CASE_SKIP = re.compile(r"logo", re.I)   # the agency logo is an image, not case data
+PENDING = "pending:"   # placeholder for a media file that is stored only if its record is taken
 
 
 class LavaSource:
@@ -127,8 +138,10 @@ def media_line(item) -> dict:
 def import_lava(folder: Path, out: Path, schemas: Path, files: str = "all", validate: bool = False,
                 index: bool = True, title: str | None = None, operator: str | None = None, device_id: str = "dev-01",
                 device_label: str | None = None, evidence_ref: str | None = None, workers: int = 0,
-                progress=print) -> dict:
+                progress=print, sel: selection.Selection | None = None) -> dict:
     t0 = time.time()
+    sel = sel or selection.Selection()
+    lazy = sel.active
     src = LavaSource(folder)
     inputs = [{"name": p.name, "size": p.stat().st_size, "sha256": sha256_file(p), "md5": None, "sha1": None}
               for p in (src.db_path, src.meta_path)]
@@ -141,12 +154,16 @@ def import_lava(folder: Path, out: Path, schemas: Path, files: str = "all", vali
         key = re.sub(r"[^a-z0-9_]+", "_", str(name).strip().lower()).strip("_")
         if key and value not in (None, "") and not CASE_SKIP.search(name):
             device["x-lava.case." + key] = value
-    stats = {"artifacts": 0, "rows": 0, "row_count_mismatch": [], "missing_tables": []}
+    stats = {"artifacts": 0, "rows": 0, "row_count_mismatch": [], "missing_tables": [], "artifacts_not_mapped": 0}
     counts: dict[str, int] = {}
     demoted: dict[str, int] = {}
     with PackageWriter(out, schemas, title=title or f"LAVA import {src.dir.name}", plugin=PLUGIN, tool=src.tool,
                        host=HOST, inputs=inputs, devices=[device], operator=operator, validate=validate,
-                       index=index, workers=workers) as w:
+                       index=index, workers=workers, selection=sel) as w:
+        if lazy:
+            msg = "selection: only media of the records taken are stored; --files has no effect"
+            progress(msg)
+            w.log("info", msg)
         stored: dict[str, str | None] = {}   # media item id -> sha256 (None: file missing)
 
         def store(item) -> str | None:
@@ -171,7 +188,23 @@ def import_lava(folder: Path, out: Path, schemas: Path, files: str = "all", vali
             if row[0] in stored:
                 return stored[row[0]]
             item = src.media_item(row[0])
-            return store(item) if item else None
+            if item is None:
+                return None
+            if lazy and src.media_path(item[2]) is not None:
+                return PENDING + item[0]
+            return store(item)
+
+        def take_files(rec):
+            """Store the media of a taken record and put their sha256 in place of the placeholders."""
+            out, seen = [], set()
+            for f in rec.get("files") or ():
+                sha = f["sha256"]
+                if sha.startswith(PENDING):
+                    sha = store(src.media_item(sha[len(PENDING):]))
+                if (sha, f["role"]) not in seen:
+                    seen.add((sha, f["role"]))
+                    out.append(dict(f, sha256=sha))
+            rec["files"] = out
 
         def describe(ref: str) -> dict | None:
             """What the media item of a reference says about a file that is not stored."""
@@ -182,7 +215,7 @@ def import_lava(folder: Path, out: Path, schemas: Path, files: str = "all", vali
             line = media_line(item)
             return {"name": line["name"], "original_path": line["original_path"], "mime": line["mime"]}
 
-        if files == "all" and "_lava_media_items" in src.tables:
+        if files == "all" and not lazy and "_lava_media_items" in src.tables:
             for item in src.media_items():
                 store(item)
         mapper = Mapper(resolve, describe, src.mms_parts())
@@ -196,15 +229,28 @@ def import_lava(folder: Path, out: Path, schemas: Path, files: str = "all", vali
             stats["artifacts"] += 1
             prov = {"x-lava.artifact": a.name, "x-lava.category": a.category, "x-lava.module": a.art.get("module")}
             n_rows = 0
+            mapped = not (sel.types and not possible_types(a) & set(sel.types))   # else no row can match
+            if not mapped:
+                stats["artifacts_not_mapped"] += 1
+            n_records = 0
             for rows in src.rows(a):
                 n_rows += len(rows)
+                if not mapped:   # one record per row, or per group of MMS part rows: counted, not mapped
+                    n_records += 1
+                    continue
                 for rec in mapper.records(a, rows):
                     rec = checked(rec, demoted)
+                    if not sel.matches(rec):
+                        continue
+                    if lazy:
+                        take_files(rec)
                     w.add_record(rec, prov)
                     counts[rec["type"]] = counts.get(rec["type"], 0) + 1
                 if time.time() - last > 10:
                     last = time.time()
                     progress(f"{w.n_records} records, {w.n_files} files, {w.n_rejected} rejected")
+            if not mapped:
+                sel.skip(n_records)
             stats["rows"] += n_rows
             if a.art.get("record_count") is not None and n_rows != a.art["record_count"]:
                 stats["row_count_mismatch"].append(a.table)
@@ -218,7 +264,7 @@ def import_lava(folder: Path, out: Path, schemas: Path, files: str = "all", vali
             w.log("warning", f"{unresolved} media references without a file in the LAVA folder")
     stats.update(device=device_id, records=w.n_records, rejected=w.n_rejected, files_stored=w.n_files,
                  mapped_by_type=counts, kept_as_other=demoted, missing_files=mapper.missing,
-                 media_unresolved=len(mapper.warnings),
+                 media_unresolved=len(mapper.warnings), selection=sel.report(),
                  tool=src.tool, total_s=round(time.time() - t0, 1))
     return stats
 
@@ -239,17 +285,25 @@ def main(argv=None) -> int:
     ap.add_argument("--device-id", default="dev-01")
     ap.add_argument("--device-label")
     ap.add_argument("--evidence-ref", help="exhibit number of the device")
+    selection.add_arguments(ap)
     a = ap.parse_args(argv)
+    try:
+        sel = selection.Selection.from_args(a)
+    except (ValueError, OSError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
     try:
         stats = import_lava(a.lava, a.out, a.schemas, a.files, a.validate, not a.no_index, a.title, a.operator,
                             a.device_id, a.device_label, a.evidence_ref,
                             a.workers if a.workers is not None else
-                            (max(0, (os.cpu_count() or 1) - 1) if a.validate else 0))
+                            (max(0, (os.cpu_count() or 1) - 1) if a.validate else 0), sel=sel)
     except (FileNotFoundError, RuntimeError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
     print(json.dumps(stats, indent=2))
-    return 0
+    for line in sel.report():
+        print(line, file=sys.stderr)
+    return 1 if sel.not_found() else 0
 
 
 if __name__ == "__main__":

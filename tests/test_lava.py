@@ -196,8 +196,15 @@ def test_lava_roundtrip(arca_spec, lava, package, tmp_path):
             cur = db.execute(f'SELECT * FROM "{a["tablename"]}"')
             names = [c[0] for c in cur.description]
             rows += [dict(zip(names, r)) for r in cur]
-    names = {a["name"] for arts in meta["artifacts"].values() for a in arts}
-    assert {"ARCA Web History", "ARCA App Usage", "ARCA Messages - Chat - Messages"} <= names
+    # every artifact of the LEAPP is in its original category under its original name (same-tool exception)
+    placed = {(c, a["name"]) for c, arts in meta["artifacts"].items() for a in arts}
+    src_meta = json.loads((lava / "_lava_data.lava").read_text())
+    src_db = sqlite3.connect(lava / "_lava_artifacts.db")
+    original = {(c, a["name"]) for c, arts in src_meta["artifacts"].items() for a in arts
+                if src_db.execute(f'SELECT count(*) FROM "{a["tablename"]}"').fetchone()[0]}
+    assert placed == original
+    assert all(a["module"].startswith("arca_") and "not the output of a LEAPP module" in a["description"]
+               for m in meta["meta"]["modules"] for a in m["artifacts"] for a in [dict(a, module=m["module_name"])])
     sources = {}
     for r in rows:
         table, ids = r["source_locator"].split(";")[1:3]
@@ -269,11 +276,11 @@ def test_conversation_label_roundtrip(arca_spec, tmp_path):
     src = make_lava(tmp_path / "lava", "--conversations")
     import_lava(src, tmp_path / "p.arca", arca_spec / "schemas" / "0.1", progress=lambda m: None)
     export(tmp_path / "p.arca", tmp_path / "out", progress=lambda m: None)
-    assert conversation_column(tmp_path / "out", "ARCA Messages - Conversations - Messages") == {
+    assert conversation_column(tmp_path / "out", "Conversations - Messages") == {
         "c1": {("Peer A", None)},                                      # outgoing row: sender replaced by LAVA
         "c2": {("Synthetic Group", "Synthetic Group"), ("Synthetic Group", None)},
         "c3": {("+99900000099, Peer D, Peer E +2", None)},             # no names in LAVA: identifiers, sorted
         "c4": {("c4", None)}}
     # owner unknown: the owner's number is the sender of the outgoing row and stays in the label
-    assert conversation_column(tmp_path / "out", "ARCA Messages - Chat - Messages") == {
+    assert conversation_column(tmp_path / "out", "Chat - Messages") == {
         "t1": {("+99900000001, +99900000002", None)}, "t2": {("user.one", None)}}

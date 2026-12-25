@@ -5,6 +5,7 @@ Usage: arca-import-ufdr <in.ufdr> <out.arca> --schemas <arca-spec>/schemas/0.1
                                [--files all|referenced] [--validate] [--no-index] [--workers N]
                                [--title TEXT] [--operator NAME] [--device-id ID] [--device-label TEXT]
                                [--evidence-ref REF] [--source auto|db|xml] [--temp-dir DIR]
+                               [--types TYPE,TYPE] [--app NAME] [--artifact NAME] [--app-aliases FILE]
 
 Models and files are read from DbData/database.db (newer UFDRs, arca_tools.importers.ufdr.dbreader) or from
 report.xml (older UFDRs, arca_tools.importers.ufdr.reader); both give the same Model dicts and go through the same
@@ -20,6 +21,13 @@ The UFDR file is only read. Tagged files with content (a 'Local Path' that exist
 byte-identical under their SHA-256 with one files.jsonl line each (original path, file system times, deleted
 flag, MD5 as reported). With --files referenced only files that a record refers to are stored; tagged images,
 videos, audio files and documents always are, because each gets a media record.
+
+Selection (arca_tools.selection, type AND (app OR artifact)): every record is decided once, after duplicates are
+dropped and after importers.common.checked(). Then only the files that taken records refer to are stored, with their
+files.jsonl lines; --files has no effect. Mapping a model would store its attachments, so with a selection the mapper
+gets a resolver that only looks a file up and returns a placeholder; the files of a taken record are stored afterwards
+and the placeholders replaced. The run entry gets the selection (spec 3), the report goes to the console and the log,
+and a requested app or artifact that finds nothing gives exit code 1.
 """
 from __future__ import annotations
 
@@ -34,6 +42,7 @@ import time
 from contextlib import closing
 from pathlib import Path
 
+from arca_tools import selection
 from arca_tools.writer import PackageWriter, sha256_file
 from arca_tools.importers.common import checked
 from arca_tools.importers.ufdr.dbreader import DbSource, DbUnreadable
@@ -41,6 +50,7 @@ from arca_tools.importers.ufdr.mapping import PLUGIN, Mapper, from_db, media_kin
 from arca_tools.importers.ufdr.reader import UfdrSource
 
 HOST = {"name": "ufdr-importer (standalone host)", "version": "0.1.0"}
+PENDING = "pending:"   # placeholder for a file that is stored only if the record that refers to it is taken
 FILE_TIME_ROLES = {"CreationTime": "created", "ModifyTime": "modified", "AccessTime": "accessed"}
 MD5_RE = re.compile(r"^[0-9a-f]{32}$")
 
@@ -156,19 +166,21 @@ def open_source(ufdr: Path, source: str = "auto", temp_dir=None, progress=print)
 def import_ufdr(ufdr: Path, out: Path, schemas: Path, files: str = "all", validate: bool = False, index: bool = True,
                 title: str | None = None, operator: str | None = None,
                 device_id: str = "dev-01", device_label: str | None = None, workers: int = 0, progress=print,
-                evidence_ref: str | None = None, source: str = "auto", temp_dir=None) -> dict:
+                evidence_ref: str | None = None, source: str = "auto", temp_dir=None,
+                sel: selection.Selection | None = None) -> dict:
     t0 = time.time()
+    sel = sel or selection.Selection()
     src, read_from, source_notes = open_source(ufdr, source, temp_dir, progress)
     try:
         return _import(src, read_from, source_notes, t0, ufdr, out, schemas, files, validate, index, title, operator,
-                       device_id, device_label, workers, progress, evidence_ref, temp_dir)
+                       device_id, device_label, workers, progress, evidence_ref, temp_dir, sel)
     finally:
         if isinstance(src, DbSource):
             src.close()
 
 
 def _import(src, read_from, source_notes, t0, ufdr, out, schemas, files, validate, index, title, operator,
-            device_id, device_label, workers, progress, evidence_ref, temp_dir) -> dict:
+            device_id, device_label, workers, progress, evidence_ref, temp_dir, sel) -> dict:
     size = ufdr.stat().st_size
     progress(f"hashing input ({size / 1e9:.2f} GB)")
     ufdr_sha = sha256_file(ufdr)
@@ -197,8 +209,13 @@ def _import(src, read_from, source_notes, t0, ufdr, out, schemas, files, validat
             tool={"name": "Cellebrite UFDR", "version": src.project.get("reportVersion")}, host=HOST,
             inputs=[{"name": ufdr.name, "size": size, "sha256": ufdr_sha, "md5": None, "sha1": None}],
             devices=[device], operator=operator, validate=validate, index=index,
-            workers=workers) as w:
+            workers=workers, selection=sel) as w:
         w.log("info", f"models and files read from {read_from}")
+        lazy = sel.active   # decide first, store afterwards
+        if lazy:
+            msg = "selection: only files of the records taken are stored; --files has no effect"
+            progress(msg)
+            w.log("info", msg)
         for level, msg in source_notes:
             w.log(level, msg)
         w.log("info", f"device info from {dev_source}: {len(entries)} entries")
@@ -217,6 +234,23 @@ def _import(src, read_from, source_notes, t0, ufdr, out, schemas, files, validat
             table.set_sha(file_id, sha)
             return sha
 
+        pending: dict[str, tuple[str, str, str]] = {}   # placeholder -> (file id, path in the UFDR, files.jsonl line)
+
+        def later(fid, local_path, line_json):
+            """Placeholder for a file that is stored only when a record that refers to it is taken."""
+            token = PENDING + fid
+            pending.setdefault(token, (fid, local_path, line_json))
+            return token
+
+        def materialize(token):
+            fid, local_path, line_json = pending[token]
+            row = table.get(fid)
+            if row and row[3]:
+                return row[3]
+            if not row:
+                table.add(fid, local_path.replace("\\", "/"), line_json, None)
+            return store(fid, local_path, line_json)
+
         def resolve(file_id, local_path):
             row = table.get(file_id, local_path)
             if row:
@@ -224,7 +258,7 @@ def _import(src, read_from, source_notes, t0, ufdr, out, schemas, files, validat
                 if sha:
                     return sha
                 if lp and src.has_member(lp):
-                    return store(fid, lp, line_json)
+                    return later(fid, lp, line_json) if lazy else store(fid, lp, line_json)
                 return None
             if file_id and not src.tagged_files_done:
                 raise LookupError(file_id)          # tagged file may still follow: defer the model
@@ -232,9 +266,23 @@ def _import(src, read_from, source_notes, t0, ufdr, out, schemas, files, validat
                 fid = "attachment:" + local_path
                 line = {"name": os.path.basename(local_path.replace("\\", "/")), "original_path": None,
                         "locator": f"local_path={local_path}", "x-ufed.local_path": local_path}
+                if lazy:
+                    return later(fid, local_path, json.dumps(line))
                 table.add(fid, local_path.replace("\\", "/"), json.dumps(line), None)
                 return store(fid, local_path, json.dumps(line))
             return None
+
+        def take_files(rec):
+            """Store the files of a taken record and put their sha256 in place of the placeholders."""
+            out, seen = [], set()
+            for f in rec.get("files") or ():
+                sha = f["sha256"]
+                if sha.startswith(PENDING):
+                    sha = materialize(sha)
+                if (sha, f["role"]) not in seen:   # two placeholders can be the same content
+                    seen.add((sha, f["role"]))
+                    out.append(dict(f, sha256=sha))
+            rec["files"] = out
 
         def describe(file_id):
             """Name and device path of a tagged file without content, for missing_files."""
@@ -262,6 +310,10 @@ def _import(src, read_from, source_notes, t0, ufdr, out, schemas, files, validat
             if rec["type"] != intended:   # counted per UFED model type and reason for the log
                 key = f"{rec['attrs'].get('x-ufed.model_type')}: {rec['attrs']['x-arca-tools.not_mapped_because']}"
                 demoted_models[key] = demoted_models.get(key, 0) + 1
+            if not sel.matches(rec):
+                return
+            if lazy:
+                take_files(rec)
             w.add_record(rec, prov)
             counts[rec["type"]] = counts.get(rec["type"], 0) + 1
         media_stats: dict[str, int] = {}        # media records per media_kind
@@ -277,6 +329,11 @@ def _import(src, read_from, source_notes, t0, ufdr, out, schemas, files, validat
                 if local and src.has_member(local):
                     table.add(fid, local.replace("\\", "/"), line_json, None)
                     sha = None
+                    if lazy:   # stored only if its media record is taken (or a taken record refers to it)
+                        if mkind:
+                            emit(mapper.media(item, later(fid, local, line_json)))
+                            media_stats[mkind] = media_stats.get(mkind, 0) + 1
+                        continue
                     if files == "all" or mkind:   # a media record refers to its file, so it is always stored
                         table.flush()
                         sha = store(fid, local, line_json)
@@ -330,6 +387,7 @@ def _import(src, read_from, source_notes, t0, ufdr, out, schemas, files, validat
             w.log("info", f"{stats['files_without_content']} tagged files have no content in the UFDR")
         t_commit = time.time()
     stats.update(device=device_id, extractions=len(src.extractions))
+    stats["selection"] = sel.report()
     stats.update(records=w.n_records, rejected=w.n_rejected, files_stored=w.n_files, mapped_by_type=counts,
                  kept_as_other=demoted_models, missing_files=mapper.missing, report_version=src.project.get("reportVersion"))
     stats["commit_s"] = round(time.time() - t_commit, 1)
@@ -360,17 +418,25 @@ def main(argv=None) -> int:
                          "database if it is there and readable, else report.xml (auto, default)")
     ap.add_argument("--temp-dir", type=Path,
                     help="folder for temporary files (the database copy holds evidence; it is deleted afterwards)")
+    selection.add_arguments(ap)
     a = ap.parse_args(argv)
+    try:
+        sel = selection.Selection.from_args(a)
+    except (ValueError, OSError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
     try:
         stats = import_ufdr(a.ufdr, a.out, a.schemas, a.files, a.validate, not a.no_index, a.title,
                             a.operator, a.device_id, a.device_label,
                             a.workers if a.workers is not None else (max(0, (os.cpu_count() or 1) - 1) if a.validate else 0),
-                            evidence_ref=a.evidence_ref, source=a.source, temp_dir=a.temp_dir)
+                            evidence_ref=a.evidence_ref, source=a.source, temp_dir=a.temp_dir, sel=sel)
     except SourceError as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
     print(json.dumps(stats, indent=2))
-    return 0
+    for line in sel.report():
+        print(line, file=sys.stderr)
+    return 1 if sel.not_found() else 0
 
 
 if __name__ == "__main__":

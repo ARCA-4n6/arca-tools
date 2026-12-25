@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Importers and exporters are independent (arca-spec 8.6): a change in one tool must not reach the exporters of others.
+"""Importers and exporters are independent (arca-spec section 8): a change in one tool must not reach the exporters of others.
 
 Two checks: no exporter names an `x-` field of another tool, and the LAVA export stays the same when every UFED field
 is renamed or `raw` has a different structure.
@@ -13,20 +13,23 @@ import pytest
 
 from test_pipeline import make_ufdr
 
-EXPORTERS = Path(__file__).resolve().parents[1] / "src" / "arca_tools" / "exporters"
+SRC = Path(__file__).resolve().parents[1] / "src" / "arca_tools"
+EXPORTERS = SRC / "exporters"
+# Modules that read packages for every tool, like an exporter: they may name no tool's x- field at all.
+READERS = [SRC / "selection.py", SRC / "listing.py"]
 OWN = {"lava": {"lava"}, "ufdr": {"ufed"}}   # exporter module -> producer of its own format (same-tool exception)
 SHARED = {"arca-tools"}
 X_FIELD = re.compile(r"\bx-([a-z0-9][a-z0-9_-]*)\.")
 
 
-@pytest.mark.parametrize("module", sorted(p for p in EXPORTERS.rglob("*.py")), ids=lambda p: p.name)
+@pytest.mark.parametrize("module", sorted(EXPORTERS.rglob("*.py")) + READERS, ids=lambda p: p.name)
 def test_exporter_names_no_foreign_field(module):
-    owner = module.relative_to(EXPORTERS).parts[0].removesuffix(".py")
+    owner = module.relative_to(EXPORTERS).parts[0].removesuffix(".py") if EXPORTERS in module.parents else None
     allowed = OWN.get(owner, set()) | SHARED
     foreign = [f"{module.name}:{n}: {line.strip()}" for n, line in
                enumerate(module.read_text(encoding="utf-8").splitlines(), 1)
                if any(producer not in allowed for producer in X_FIELD.findall(line))]
-    assert not foreign, "exporter uses fields of another tool (arca-spec 8.6):\n" + "\n".join(foreign)
+    assert not foreign, "exporter uses fields of another tool (arca-spec section 8):\n" + "\n".join(foreign)
 
 
 def test_lava_main_time_prefers_common_role():

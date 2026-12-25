@@ -108,6 +108,20 @@ media (tagged files)
 - Every other metadata item of the file entry as x-ufed.meta.<name in lowercase>.
 Files of other classes (databases, applications, text, ...) and tagged files without content get no record.
 
+App of a record (spec 5.2, attrs.app and attrs.app_name, since plugin 0.5.0)
+- app_name = Source as stored, only for the model types in APP_SOURCE_MODELS, whose Source names an app. For the other
+  model types Source names a log or database (e.g. a usage or location history), or for some records an app and for
+  others a log; there app_name stays null and Source stays in x-ufed.source. ApplicationUsage: app_name = Name.
+- app (package id) only from a field that states one: Identifier of AppsUsageLog and ApplicationUsage. The model field
+  ServiceIdentifier was empty for every model of the real UFDR checked, so it is not read. No id is derived from a
+  name or a path.
+- media: app_name = the file attribute decodedApplication (report.xml) / Nodes.SourceApplicationName (database.db).
+  It names the app whose data folder holds the file (checked on the real UFDR: every value matches the package folder
+  of the path). The file item ServiceIdentifier (a package id) names the app the media came from, not the app the file
+  belongs to; it stays x-ufed.meta.serviceidentifier.
+- source_artifact = the plain UFED model type (Call, Chat, InstantMessage, ...), or `tagged file` for media; the tool is
+  in the provenance.
+
 Timestamps: encoding iso8601, raw = the text as stored, utc computed here from the offset in the text
 (spec 6.3 says the host computes it; this importer plays both roles).
 """
@@ -126,7 +140,17 @@ from arca_tools.importers.common import missing_file
 #        messages (ChatType, Account) reach the messages, embedded messages become records of their own
 #        (x-ufed.embedded_only). database.db: messages linked to a chat by its PaId, file path and media attributes
 #        as in report.xml. Locators and record ids stay; the output for the same input changes (spec 8.4).
-PLUGIN = {"name": "ufdr-importer", "version": "0.4.0"}
+# 0.5.0: attrs.app_name from Source (APP_SOURCE_MODELS), from Name of ApplicationUsage and from decodedApplication of
+#        tagged files; source_artifact without the prefix "UFED". Locators and record ids stay.
+PLUGIN = {"name": "ufdr-importer", "version": "0.5.0"}
+# UFED model types whose field Source names the app the data belongs to: checked per model type on a real UFDR
+# (reportVersion 8.5, database.db and report.xml), every value an app name. Not listed, because Source names a log or a
+# database for all or some of their models: AppsUsageLog, ApplicationUsage, DeviceConnectivity, DeviceEvent,
+# DeviceInfoEntry, InstalledApplication, Journey, Location, Notification, Password, RecognizedDevice, UserAccount,
+# WirelessNetwork. Model types not seen there are not listed either: no app is guessed.
+APP_SOURCE_MODELS = {"InstantMessage", "Chat", "Email", "Call", "Contact", "SearchedItem", "FileDownload",
+                     "VisitedPage", "ActivitySensorData", "Autofill", "Cookie", "CreditCard", "FileUpload", "Note",
+                     "SocialMediaActivity"}
 TZ_RE = re.compile(r"(Z|[+-]\d{2}:\d{2})$")
 DUR_RE = re.compile(r"^(?:(\d+)\.)?(\d{1,2}):(\d{2}):(\d{2})(?:\.(\d+))?$")
 PHONE_RE = re.compile(r"^\+?[\d\s()./-]{5,}$")
@@ -340,6 +364,14 @@ def lookup(table: dict, word: str | None, default: str) -> str:
     return table.get((word or "").strip().lower(), default)
 
 
+def app_name(m: dict, source: str | None = None) -> str | None:
+    """Display name of the app as stored: Source (or the given source) where the model type names apps in Source."""
+    if m["type"] not in APP_SOURCE_MODELS:
+        return None
+    value = source if source is not None else f(m, "Source")
+    return value if value and value.strip() else None
+
+
 class Mapper:
     """Turns models into records. `resolve_file(file_id, local_path)` returns a stored sha256 or None;
     `describe_file(file_id)` returns what the tagged file says about a file without content (name, original_path)
@@ -398,11 +430,12 @@ class Mapper:
         status = f(m, "Status")
         kind = message_kind(m, body, files, missing)
         attrs = {"direction": direction, "service": source.lower() if source else None,
+                 "app_name": app_name(m, source),
                  "kind": kind, "thread": thread,
                  "source_message_id": f(m, "Identifier"),
                  "status": MSG_STATUS.get((status or "").lower(), "unknown" if status else None),
                  "deleted": deleted(m), "subject": f(m, "Subject"),
-                 "source_artifact": f"UFED {chat['attrs'].get('type') if chat else m['type']}",
+                 "source_artifact": chat["attrs"].get("type") if chat else m["type"],
                  **ufed_common(m)}
         for k, v in (("x-ufed.status", status), ("x-ufed.message_type", f(m, "Type")),
                      ("x-ufed.source", source), ("x-ufed.source_application", f(m, "SourceApplication")),
@@ -443,8 +476,9 @@ class Mapper:
         attrs = {"direction": direction, "duration_s": duration,
                  "service": f(m, "Source").lower() if f(m, "Source") else None,
                  "status": CALL_STATUS.get(call_status.lower(), "unknown") if call_status else None,
+                 "app_name": app_name(m),
                  "media": {True: "video", False: "audio"}.get(video), "deleted": deleted(m),
-                 "source_artifact": "UFED Call", **ufed_common(m)}
+                 "source_artifact": m["type"], **ufed_common(m)}
         for k, v in (("x-ufed.call_type", f(m, "Type")), ("x-ufed.call_status", f(m, "Status")),
                      ("x-ufed.direction", f(m, "Direction")),
                      ("x-ufed.duration", f(m, "Duration")), ("x-ufed.source", f(m, "Source"))):
@@ -462,8 +496,8 @@ class Mapper:
             kind = ENTRY_KINDS.get(e["type"], "other")
             parties.append({"role": "contact", "kind": kind, "value": v, "value_norm": norm(kind, v),
                             "display_name": f(m, "Name"), "is_self": None})
-        attrs = {"name": f(m, "Name"), "account": f(m, "Account"), "deleted": deleted(m),
-                 "source_artifact": "UFED Contact", **ufed_common(m)}
+        attrs = {"name": f(m, "Name"), "account": f(m, "Account"), "app_name": app_name(m), "deleted": deleted(m),
+                 "source_artifact": m["type"], **ufed_common(m)}
         if f(m, "Source"):
             attrs["x-ufed.source"] = f(m, "Source")
         return {"type": "contact", "locator": locator(m),
@@ -478,7 +512,7 @@ class Mapper:
         except (TypeError, ValueError):
             return None
         attrs = {"latitude": lat, "longitude": lon, "label": f(m, "Name") or f(m, "PositionAddress"),
-                 "deleted": deleted(m), "source_artifact": "UFED Location", **ufed_common(m)}
+                 "app_name": app_name(m), "deleted": deleted(m), "source_artifact": m["type"], **ufed_common(m)}
         for k, v in (("x-ufed.gps_horizontal_accuracy", f(m, "GpsHorizontalAccuracy")), ("x-ufed.source", f(m, "Source")),
                      ("x-ufed.category", f(m, "Category")), ("x-ufed.origin", f(m, "Origin"))):
             if v is not None:
@@ -492,7 +526,9 @@ class Mapper:
               files=None, missing=None) -> dict:
         """Record of rtype: attrs plus deleted, source_artifact, the common x-ufed fields and `extra` (x-ufed fields
         as stored, empty ones left out)."""
-        attrs = dict(attrs, deleted=deleted(m), source_artifact=f"UFED {m['type']}", **ufed_common(m))
+        if rtype != "web_visit":   # web_visit names the app in browser and has no app_name
+            attrs.setdefault("app_name", app_name(m))
+        attrs = dict(attrs, deleted=deleted(m), source_artifact=m["type"], **ufed_common(m))
         rec = {"type": rtype, "locator": locator(m), "times": timed_fields(m, times),
                "parties": [p for p in parties if p], "text": text, "files": files or [],
                "attrs": put(attrs, extra), "raw": m}
@@ -592,7 +628,8 @@ class Mapper:
                  for n, t in m.get("field_types", {}).items() if t == "TimeStamp"}
         files, missing = self.attachments(m)
         rec = {"type": "other", "locator": locator(m), "times": timed_fields(m, roles), "parties": [], "text": None,
-               "files": files, "attrs": {"source_artifact": f"UFED {m['type']}", **ufed_common(m)}, "raw": m}
+               "files": files, "attrs": put({"source_artifact": m["type"]}, [("app_name", app_name(m))]) | ufed_common(m),
+               "raw": m}
         if missing:
             rec["missing_files"] = missing
         return rec
@@ -613,7 +650,7 @@ class Mapper:
                  "camera_make": items.get("EXIFCameraMaker") or items.get("Camera Vendor"),
                  "camera_model": items.get("EXIFCameraModel") or items.get("Camera Model"),
                  "deleted": {"deleted": True, "intact": False}.get((a.get("deleted") or "").lower()),
-                 "source_artifact": "UFED tagged file"}
+                 "app_name": a.get("decodedApplication") or None, "source_artifact": "tagged file"}
         lat, lon = as_float(items.get("Associated Location Latitude")), as_float(items.get("Associated Location Longitude"))
         if lat is not None and lon is not None and -90 <= lat <= 90 and -180 <= lon <= 180:
             attrs.update(latitude=lat, longitude=lon)
