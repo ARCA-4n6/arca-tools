@@ -132,6 +132,8 @@ def test_marked_as_converted_with_receipt(arca_spec, tmp_path):
     stats = export(tmp_path / "a.arca", out, operator="analyst01")
     root = report(Path(stats["ufdr"]))
     assert "not an original UFDR" in root.get("name")
+    with zipfile.ZipFile(stats["ufdr"]) as z:   # Cellebrite Reader shows nothing without line breaks between the tags
+        assert not re.search(r"<(\w+)[^<>]*></(?!\1>)|/><|</\w+><|<(\w+)[^<>]*><\w", z.read("report.xml").decode())
     assert all(e.get("name").startswith("ARCA export") for e in root.iter(f"{NS}extractionInfo"))
     assert any("not an original Cellebrite" in (i.text or "") for i in root.iter(f"{NS}item"))
     receipt = json.loads((out / "arca-export-receipt.json").read_text())

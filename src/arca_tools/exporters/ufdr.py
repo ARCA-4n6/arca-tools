@@ -86,7 +86,7 @@ from arca_tools import selection as sel_module
 from arca_tools.exporters.lava import (CHUNK, RECEIPT_NAME, RECORD_LIST_NAME, ArcaPackage, ExportTrail,
                                        write_receipt)
 
-NAME, VERSION = "arca-to-ufdr", "0.1.0"
+NAME, VERSION = "arca-to-ufdr", "0.1.1"
 NS = "http://pa.cellebrite.com/report/2.0"
 REPORT_VERSION = "5.0.0.0"
 EXTRACTION_TYPE = "AdvancedLogical"
@@ -281,6 +281,13 @@ def related_files(fd: dict) -> list[dict]:
     """The related files of a tagged file, without those whose structure is not the expected one."""
     found = fd.get("related_files")
     return [r for r in found if is_file(r) and _texts(r.get("times"))] if isinstance(found, list) else []
+
+
+def spaced(xml: str) -> str:
+    """A line break after every tag that another tag follows; an element without content stays as it is. Cellebrite
+    Reader showed no content of files without line breaks (tested 2026-12-25)."""
+    xml = re.sub(r"<(\w+)[^<>]*></\1>|>(?=<)", r"\g<0>\n", xml)
+    return xml + "\n" if xml.endswith(">") else xml
 
 
 class Exporter:
@@ -864,8 +871,8 @@ class Exporter:
                 write(f"<item{x.attrs(attrs)}>{x.text(v)}</item>")
         write("</metadata>\n<taggedFiles>\n")
         with open(files, encoding="utf-8") as fh:
-            for block in iter(lambda: fh.read(CHUNK), ""):
-                write(block)
+            for line in fh:   # never cuts a tag
+                write(line)
         write("</taggedFiles>\n<decodedData>\n")
         if self.db.execute("SELECT 1 FROM chat LIMIT 1").fetchone():
             write('<modelType type="Chat">\n')
@@ -1051,7 +1058,7 @@ def export(pkg_path: Path, out: Path, name: str | None = None, files: str | None
             info = zipfile.ZipInfo("report.xml", date_time=date)
             info.compress_type = zipfile.ZIP_DEFLATED
             with z.open(info, "w", force_zip64=True) as fh:
-                ex.report(lambda s: fh.write(s.encode("utf-8")), title, criteria)
+                ex.report(lambda s: fh.write(spaced(s).encode("utf-8")), title, criteria)
         for run, dev, sha in db.execute("SELECT DISTINCT run_id, device_id, sha256 FROM file").fetchall():
             trail.current = (run, dev)
             trail.file(sha)
