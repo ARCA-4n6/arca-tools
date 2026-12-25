@@ -2,7 +2,7 @@
 """Cellebrite UFDR -> ARCA v0.1 package.
 
 Usage: arca-import-ufdr <in.ufdr> <out.arca> --schemas <arca-spec>/schemas/0.1
-                               [--files all|referenced] [--validate] [--no-index] [--workers N]
+                               [--files all|referenced] [--validate] [--workers N]
                                [--title TEXT] [--operator NAME] [--device-id ID] [--device-label TEXT]
                                [--evidence-ref REF] [--source auto|db|xml] [--temp-dir DIR]
                                [--types TYPE,TYPE] [--app NAME] [--artifact NAME] [--app-aliases FILE]
@@ -163,7 +163,7 @@ def open_source(ufdr: Path, source: str = "auto", temp_dir=None, progress=print)
         raise SourceError(f"neither database.db nor report.xml can be read: {e}") from e
 
 
-def import_ufdr(ufdr: Path, out: Path, schemas: Path, files: str = "all", validate: bool = False, index: bool = True,
+def import_ufdr(ufdr: Path, out: Path, schemas: Path, files: str = "all", validate: bool = False,
                 title: str | None = None, operator: str | None = None,
                 device_id: str = "dev-01", device_label: str | None = None, workers: int = 0, progress=print,
                 evidence_ref: str | None = None, source: str = "auto", temp_dir=None,
@@ -172,14 +172,14 @@ def import_ufdr(ufdr: Path, out: Path, schemas: Path, files: str = "all", valida
     sel = sel or selection.Selection()
     src, read_from, source_notes = open_source(ufdr, source, temp_dir, progress)
     try:
-        return _import(src, read_from, source_notes, t0, ufdr, out, schemas, files, validate, index, title, operator,
+        return _import(src, read_from, source_notes, t0, ufdr, out, schemas, files, validate, title, operator,
                        device_id, device_label, workers, progress, evidence_ref, temp_dir, sel)
     finally:
         if isinstance(src, DbSource):
             src.close()
 
 
-def _import(src, read_from, source_notes, t0, ufdr, out, schemas, files, validate, index, title, operator,
+def _import(src, read_from, source_notes, t0, ufdr, out, schemas, files, validate, title, operator,
             device_id, device_label, workers, progress, evidence_ref, temp_dir, sel) -> dict:
     size = ufdr.stat().st_size
     progress(f"hashing input ({size / 1e9:.2f} GB)")
@@ -208,7 +208,7 @@ def _import(src, read_from, source_notes, t0, ufdr, out, schemas, files, validat
             out, schemas, title=title or f"UFDR import {ufdr.name}", plugin=PLUGIN,
             tool={"name": "Cellebrite UFDR", "version": src.project.get("reportVersion")}, host=HOST,
             inputs=[{"name": ufdr.name, "size": size, "sha256": ufdr_sha, "md5": None, "sha1": None}],
-            devices=[device], operator=operator, validate=validate, index=index,
+            devices=[device], operator=operator, validate=validate,
             workers=workers, selection=sel) as w:
         w.log("info", f"models and files read from {read_from}")
         lazy = sel.active   # decide first, store afterwards
@@ -227,8 +227,7 @@ def _import(src, read_from, source_notes, t0, ufdr, out, schemas, files, validat
 
         def store(file_id, local_path, line_json):
             line = json.loads(line_json)
-            mime = None
-            sha = w.add_file(lambda: src.open_member(local_path), src.member_size(local_path), mime)
+            sha = w.add_file(lambda: src.open_member(local_path), src.member_size(local_path))
             line.update(sha256=sha, size=src.member_size(local_path))
             w.add_file_name(line)
             table.set_sha(file_id, sha)
@@ -402,9 +401,8 @@ def main(argv=None) -> int:
     ap.add_argument("--schemas", type=Path, required=True, help="<arca-spec>/schemas/0.1")
     ap.add_argument("--files", choices=["all", "referenced"], default="all")
     ap.add_argument("--validate", action="store_true",
-                    help="validate every record against the JSON Schemas at commit (optional, spec 8.5; "
+                    help="validate every record against the JSON Schemas at commit (optional, spec 9; "
                          "otherwise check the package afterwards with arca-validate)")
-    ap.add_argument("--no-index", action="store_true", help="do not write the optional position index index.sqlite (spec 5.1)")
     ap.add_argument("--workers", type=int, default=None,
                     help="worker processes for host fields and validation; default: CPUs minus one with --validate, "
                          "else 0 (without validation the transfer to workers costs more than it saves)")
@@ -426,7 +424,7 @@ def main(argv=None) -> int:
         print(f"error: {e}", file=sys.stderr)
         return 2
     try:
-        stats = import_ufdr(a.ufdr, a.out, a.schemas, a.files, a.validate, not a.no_index, a.title,
+        stats = import_ufdr(a.ufdr, a.out, a.schemas, a.files, a.validate, a.title,
                             a.operator, a.device_id, a.device_label,
                             a.workers if a.workers is not None else (max(0, (os.cpu_count() or 1) - 1) if a.validate else 0),
                             evidence_ref=a.evidence_ref, source=a.source, temp_dir=a.temp_dir, sel=sel)

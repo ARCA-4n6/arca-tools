@@ -12,6 +12,6 @@ sys.path[:0] = [str(ROOT / "src"), str(ARCA_SPEC / "tools")]
 
 @pytest.fixture(scope="session")
 def arca_spec() -> Path:
-    if not (ARCA_SPEC / "schemas" / "0.1" / "index.sql").is_file():
+    if not (ARCA_SPEC / "schemas" / "0.1" / "manifest.schema.json").is_file():
         pytest.skip("set ARCA_SPEC to a checkout of arca-spec")
     return ARCA_SPEC

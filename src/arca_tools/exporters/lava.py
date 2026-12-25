@@ -3,7 +3,7 @@
 
 Usage: arca-export-lava <package.arca> <out folder> [--types message,call] [--app NAME] [--artifact NAME]
                              [--app-aliases FILE] [--no-media] [--no-file-list] [--operator NAME]
-                             [--target-description TEXT] [--journal-writer WRITER_ID]
+                             [--target-description TEXT]
 
 Selection (arca_tools.selection): type AND (app OR artifact); without these options every record is exported. Only
 the files that the exported records refer to are copied, and with a selection the table _file_path_list lists only
@@ -13,12 +13,10 @@ code is 1.
 
 Every export writes an export receipt (arca-spec section 7) into the output folder: arca-export-receipt.json
 (what was exported, from which runs, devices and exhibit numbers, by whom, when, SHA-256 of every output file)
-and arca-export-records.txt (the exported record ids, sorted). With --journal-writer the receipt is also
-appended to the package journal as an export.done event; otherwise the package is not touched.
+and arca-export-records.txt (the exported record ids, sorted). The package is not touched.
 
-The package is opened read-only. Records are streamed from the containers (records*.jsonl) in one pass, so
-the optional position index index.sqlite is not needed; file content is found through the ZIP central
-directory. Exported are records, not raw device files, one row per record: messages, calls, contacts, locations, web
+The package is opened read-only. Records are streamed from the containers (records*.jsonl) in one pass; file
+content is found through the ZIP central directory (spec 4 rule 5). Exported are records, not raw device files, one row per record: messages, calls, contacts, locations, web
 visits and app usage in tables of their own layout; media, event, log_entry, finding and other with the main time, all
 times, text, parties and attrs as they are. Every row carries the ARCA record id, the tool, the source artifact and
 the locator, so a row in LAVA can be traced back to the package and from there to the original input. Every row also
@@ -442,7 +440,7 @@ RECORDS_RE = re.compile(r"^records(-[0-9]{3})?\.jsonl$")
 
 
 class ArcaPackage:
-    """Read-only access to a package from its containers alone (no index needed)."""
+    """Read-only access to a package from its manifest and containers."""
 
     def __init__(self, pkg: Path):
         self.pkg = pkg
@@ -552,7 +550,7 @@ def app_shown(a: dict) -> str | None:
 
 def export(pkg_path: Path, out: Path, sel: selection.Selection | None = None, media: bool = True,
            file_list: bool = True, progress=print, operator: str | None = None, target_description: str | None = None,
-           journal_writer: str | None = None, categories: Path = CATEGORIES) -> dict:
+           categories: Path = CATEGORIES) -> dict:
     t0 = time.time()
     sel = sel or selection.Selection()
     pkg = ArcaPackage(pkg_path)
@@ -722,8 +720,6 @@ def export(pkg_path: Path, out: Path, sel: selection.Selection | None = None, me
     receipt = write_receipt(pkg, out, trail, operator=operator, target_description=target_description,
                             criteria=criteria)
     names.close()
-    if journal_writer:
-        append_export_event(pkg_path, journal_writer, operator or "unknown", receipt)
     stats.update(rows=sum(counts.values()), artifacts=len(tables), skipped_types=skipped,
                  selection=sel.report(), receipt_id=receipt["receipt_id"], total_s=round(time.time() - t0, 1))
     return stats
@@ -833,34 +829,6 @@ def write_receipt(pkg: "ArcaPackage", out: Path, trail: ExportTrail, operator=No
     return receipt
 
 
-def append_export_event(pkg_path: Path, writer_id: str, author: str, receipt: dict) -> None:
-    """export.done journal event with the receipt as payload (arca-spec 7). The journal is the only part of a
-    package that may change after creation, and only by appending to this writer's own file."""
-    from ..canon import sha256_canon
-    from ..writer import uuid7, utc_now
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", writer_id):
-        raise ValueError(f"writer id {writer_id!r} is not a valid journal file name")
-    folder = pkg_path / "journal"
-    folder.mkdir(exist_ok=True)
-    path = folder / f"{writer_id}.jsonl"
-    seq, prev = 1, None
-    if path.exists():
-        last = None
-        with open(path, encoding="utf-8") as f:
-            for line in f:
-                if line.strip():
-                    last = json.loads(line)
-        if last:
-            seq, prev = last["seq"] + 1, last["hash"]
-    event = {"event_id": uuid7(), "package_id": receipt["package_id"], "writer_id": writer_id, "seq": seq,
-             "author": author, "ts_utc": utc_now(), "kind": "export.done", "target": {"export": receipt["receipt_id"]},
-             "payload": receipt, "visibility": "all", "prev_hash": prev}
-    event["hash"] = sha256_canon(event)
-    from ..canon import canon
-    with open(path, "a", encoding="utf-8", newline="\n") as f:
-        f.write(canon(event) + "\n")
-
-
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="ARCA package -> LAVA output folder")
     ap.add_argument("package", type=Path)
@@ -870,8 +838,6 @@ def main(argv=None) -> int:
     ap.add_argument("--no-file-list", action="store_true")
     ap.add_argument("--operator", help="who exports; goes into the export receipt")
     ap.add_argument("--target-description", help="free text for the receipt, e.g. where the output is handed over")
-    ap.add_argument("--journal-writer", metavar="WRITER_ID",
-                    help="also append an export.done event with the receipt to journal/<WRITER_ID>.jsonl of the package")
     a = ap.parse_args(argv)
     try:
         sel = selection.Selection.from_args(a)
@@ -879,7 +845,7 @@ def main(argv=None) -> int:
         print(f"error: {e}", file=sys.stderr)
         return 2
     stats = export(a.package, a.out, sel, not a.no_media, not a.no_file_list, operator=a.operator,
-                   target_description=a.target_description, journal_writer=a.journal_writer)
+                   target_description=a.target_description)
     print(json.dumps(stats, indent=2))
     for line in sel.report():
         print(line, file=sys.stderr)

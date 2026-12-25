@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""UFED models (generic Model dicts from arca_tools.importers.ufdr.reader) -> ARCA v0.1 records (spec 8.4 importer output).
+"""UFED models (generic Model dicts from arca_tools.importers.ufdr.reader) -> ARCA v0.1 records (spec section 5).
 
 The mapping only reads Model dicts, so it does not care whether they came from report.xml or from the
 PostgreSQL database of a newer UFDR. Every model is kept complete in `raw`.
@@ -139,7 +139,7 @@ from arca_tools.importers.common import missing_file
 # 0.4.0: report.xml: file items of <RelatedNodes> no longer go into the file's own metadata, chat fields after the
 #        messages (ChatType, Account) reach the messages, embedded messages become records of their own
 #        (x-ufed.embedded_only). database.db: messages linked to a chat by its PaId, file path and media attributes
-#        as in report.xml. Locators and record ids stay; the output for the same input changes (spec 8.4).
+#        as in report.xml. Locators and record ids stay; the output for the same input changes.
 # 0.5.0: attrs.app_name from Source (APP_SOURCE_MODELS), from Name of ApplicationUsage and from decodedApplication of
 #        tagged files; source_artifact without the prefix "UFED". Locators and record ids stay.
 PLUGIN = {"name": "ufdr-importer", "version": "0.5.0"}

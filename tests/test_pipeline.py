@@ -41,19 +41,18 @@ def ufdr(tmp_path_factory) -> Path:
     return p
 
 
-@pytest.mark.parametrize("workers,validate_at_commit,index", [(0, False, True), (2, False, False), (0, True, False),
-                                                          (2, True, True)])
-def test_import_valid(arca_spec, ufdr, tmp_path, workers, validate_at_commit, index):
+@pytest.mark.parametrize("workers,validate_at_commit", [(0, False), (2, False), (0, True), (2, True)])
+def test_import_valid(arca_spec, ufdr, tmp_path, workers, validate_at_commit):
     from arca_validate import validate
     from arca_tools.importers.ufdr.importer import import_ufdr
     out = tmp_path / "p.arca"
-    stats = import_ufdr(ufdr, out, arca_spec / "schemas" / "0.1", validate=validate_at_commit, index=index,
+    stats = import_ufdr(ufdr, out, arca_spec / "schemas" / "0.1", validate=validate_at_commit,
                         workers=workers, progress=lambda m: None)
     assert stats["rejected"] == 0
     assert stats["records"] == 18 + 3 + 3 + 3 + 3 + 4 + 2   # messages, chats, calls, contacts, locations, media, device info entries
     assert stats["media_records"] == {"image": 4}       # the attachment images are tagged images as well
-    assert (out / "index.sqlite").is_file() == index
-    report = validate(out, full=True, schema_root=arca_spec / "schemas")   # full mode also checks every position
+    assert sorted(p.name for p in out.iterdir()) == ["containers", "manifest.json"]   # no index, nothing else
+    report = validate(out, full=True, schema_root=arca_spec / "schemas")
     assert report.valid, report.to_text()
     run = json.loads((out / "manifest.json").read_text())["runs"][0]
     assert [d["device_id"] for d in run["devices"]] == ["dev-01"]
@@ -168,8 +167,9 @@ def test_incomplete_items_keep_their_type(arca_spec, tmp_path):
     assert len(shown) == 2 and any("missing.jpg" in s for s in shown)
 
 
-def test_export_receipt_and_journal(arca_spec, tmp_path):
-    """The LAVA export leaves a receipt that leads back to device, exhibit number and input hash."""
+def test_export_receipt(arca_spec, tmp_path):
+    """The LAVA export leaves a receipt that leads back to device, exhibit number and input hash; the package is not
+    touched."""
     import hashlib
     from arca_validate import validate
     from arca_validate.schemas import SchemaSet
@@ -179,8 +179,9 @@ def test_export_receipt_and_journal(arca_spec, tmp_path):
     make_ufdr(src, "--sim", "--chats", "2", "--messages-per-chat", "3", "--attachment-every", "2")
     pkg = tmp_path / "p.arca"
     import_ufdr(src, pkg, arca_spec / "schemas" / "0.1", progress=lambda m: None, evidence_ref="SYNTH-EX-1")
+    before = {p.relative_to(pkg): p.read_bytes() for p in pkg.rglob("*") if p.is_file()}
     lava = tmp_path / "lava"
-    export(pkg, lava, progress=lambda m: None, operator="analyst01", journal_writer="ws-test")
+    export(pkg, lava, progress=lambda m: None, operator="analyst01")
     receipt = json.loads((lava / "arca-export-receipt.json").read_text())
     assert SchemaSet(arca_spec / "schemas" / "0.1").errors("export-receipt.schema.json", receipt) == []
     [source] = receipt["sources"]
@@ -191,10 +192,10 @@ def test_export_receipt_and_journal(arca_spec, tmp_path):
         assert hashlib.sha256((lava / o["path"]).read_bytes()).hexdigest() == o["sha256"]
     listed = (lava / "arca-export-records.txt").read_bytes()
     assert hashlib.sha256(listed).hexdigest() == receipt["selection"]["record_list"]["sha256"]
-    report = validate(pkg, full=True, schema_root=arca_spec / "schemas")   # journal event is checked too
+    assert receipt["operator"] == "analyst01"
+    assert {p.relative_to(pkg): p.read_bytes() for p in pkg.rglob("*") if p.is_file()} == before
+    report = validate(pkg, full=True, schema_root=arca_spec / "schemas")
     assert report.valid, report.to_text()
-    event = json.loads((pkg / "journal" / "ws-test.jsonl").read_text().splitlines()[-1])
-    assert event["kind"] == "export.done" and event["payload"] == receipt
 
 
 def test_record_ids_stable(arca_spec, ufdr, tmp_path):
@@ -220,7 +221,7 @@ def test_export_lava_and_back(arca_spec, ufdr, tmp_path):
     from arca_tools.exporters.lava import export
     from arca_tools.importers.ufdr.importer import import_ufdr
     pkg = tmp_path / "p.arca"
-    import_ufdr(ufdr, pkg, arca_spec / "schemas" / "0.1", index=False, progress=lambda m: None)  # no index needed
+    import_ufdr(ufdr, pkg, arca_spec / "schemas" / "0.1", progress=lambda m: None)
     lava = tmp_path / "lava"
     stats = export(pkg, lava, progress=lambda m: None)
     assert stats["rows"] == 36 and stats["media_files"] == 4

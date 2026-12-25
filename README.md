@@ -8,7 +8,7 @@ uses them. All test data is synthetic.
 
 | Part | What it does |
 | --- | --- |
-| `arca_tools/writer.py` | Streaming ARCA package writer, usable by any importer. Adds host fields, optionally validates against the JSON Schemas, writes ZIP64 segments, the optional position index `index.sqlite` and the manifest (with the device in the run entry). Optional validation can run in worker processes. |
+| `arca_tools/writer.py` | Streaming ARCA package writer, usable by any importer. Adds host fields, optionally validates against the JSON Schemas, writes ZIP64 segments and the manifest (with the device in the run entry). Optional validation can run in worker processes. |
 | `arca_tools/canon.py` | RFC 8785 canonical JSON with a fast path. Falls back to the reference implementation of arca-spec wherever plain `json.dumps` could differ. |
 | `arca_tools/importers/ufdr/reader.py` | Streaming, read-only UFDR reader for `report.xml` (older UFDRs): tagged files, decoded models, device info. Memory stays flat, even for chats with millions of messages. |
 | `arca_tools/importers/ufdr/dbreader.py` | Read-only UFDR reader for `DbData/database.db` (newer UFDRs): the same events and model dicts as `reader.py`, with the code tables of the database. |
@@ -34,22 +34,22 @@ the network.
 python -m venv .venv && . .venv/bin/activate          # Windows: .venv\Scripts\activate
 pip install -r <arca-spec>/requirements.txt <arca-spec>
 pip install -e . -r requirements-dev.txt
-arca-import-ufdr case.ufdr case.arca --schemas <arca-spec>/schemas/0.1 [--validate] [--no-index] [--workers N]
+arca-import-ufdr case.ufdr case.arca --schemas <arca-spec>/schemas/0.1 [--validate] [--workers N]
                  [--files all|referenced] [--source auto|db|xml] [--temp-dir DIR] [selection]
-arca-import-lava <LAVA folder> case.arca --schemas <arca-spec>/schemas/0.1 [--validate] [--no-index]
+arca-import-lava <LAVA folder> case.arca --schemas <arca-spec>/schemas/0.1 [--validate]
                  [--files all|referenced] [--device-label TEXT] [--evidence-ref REF] [selection]
 arca-validate --full --schemas <arca-spec>/schemas case.arca
 arca-list case.arca [selection]
-arca-export-lava case.arca case_lava [--operator NAME] [--journal-writer WRITER_ID] [--no-media] [selection]
+arca-export-lava case.arca case_lava [--operator NAME] [--target-description TEXT] [--no-media] [selection]
     selection: [--types TYPE,TYPE] [--app NAME]... [--artifact NAME]... [--app-aliases FILE]
 ARCA_SPEC=<arca-spec> python -m pytest
 ```
 
-Schema validation at commit is optional (spec 8.5) and off by default; `--validate` turns it on. Conformance is
+Schema validation while writing is optional (arca-spec section 9) and off by default; `--validate` turns it on. Conformance is
 checked separately with `arca-validate`, for example before a package is handed over. `--workers` defaults to the
 number of CPUs minus one with `--validate` and to 0 without it: without validation, handing records to worker
-processes costs more than it saves. The position index `index.sqlite` (spec 5.1) is written by default and can
-be left out with `--no-index`; the LAVA exporter does not need it.
+processes costs more than it saves. No index is written; readers find records and files from the manifest and
+the containers alone.
 
 A UFDR is one device, even if it holds several extractions (e.g. logical, file system, SIM). The device comes from
 the UFDR itself; the person running the import does not need to know anything about it. Its identifiers are all
@@ -62,8 +62,7 @@ devices per run (arca-spec section 3) for sources where one input holds several 
 Every LAVA export writes an export receipt (arca-spec section 7) into the output folder:
 `arca-export-receipt.json` with the exported counts, the runs, devices, exhibit numbers and input hashes they come
 from, operator, time and the SHA-256 of every output file, plus `arca-export-records.txt` with the exported record
-ids. `--journal-writer WRITER_ID` also appends the receipt as an `export.done` event to the package journal, the
-only part of a package that may change after creation. A case management system can read the receipt as it is.
+ids. The package itself is not touched. A case management system can read the receipt as it is.
 
 ## Selecting by type and app
 
@@ -364,19 +363,18 @@ application itself shows the output.
 Test file: 251 MB UFDR, 638 MB `report.xml`, 275,200 records (200k messages, 20k calls, 5k contacts,
 50k locations, 200 chats), 70,000 files (20k images, 50k files of 4 KB).
 
-Measured:
+Measured when the writer still wrote the position index `index.sqlite`, which has been removed since:
 
 | Step | Time | Per record | Peak memory |
 | --- | --- | --- | --- |
 | Import, default (no validation, position index, main process) | 115 s | 0.42 ms | ~210 MB |
 | Import, no validation, 3 workers | 131 s | 0.48 ms | |
-| Import, no validation, no index, 3 workers | 140 s | 0.51 ms | ~180 MB |
 | Import with `--validate`, 3 workers | 145 s | 0.53 ms | ~230 MB |
 | Export to LAVA (one pass over the containers, incl. 20k media) | 29 s | 0.11 ms | ~95 MB |
 | `arca-validate` quick / `--full` (streaming) | 227 s / 224 s | 0.82 ms | 135 / 183 MB |
 
-Package size: 403 MB with index, 297 MB without (UFDR: 251 MB). `records.jsonl` is 958 MB uncompressed and
-65 MB deflated (~240 B per record); `index.sqlite` is 106 MB (~390 B per record, including the file table).
+Package size: 297 MB without the index (UFDR: 251 MB). `records.jsonl` is 958 MB uncompressed and
+65 MB deflated (~240 B per record).
 
 Extrapolation (estimated, linear, same hardware, one import process per device; real records are bigger than
 the synthetic ones):
@@ -388,7 +386,6 @@ the synthetic ones):
 | File I/O (hash and copy, two reads, one write) | ~25–45 min, disk-bound | ~1.5–3 h |
 | SHA-256 of the input | ~10 min | ~35 min |
 | Container size for records (deflated) | ~2.4 GB | ~10 GB |
-| `index.sqlite` (optional) | ~4 GB | ~16 GB |
 | `arca-validate` (one process) | ~2.3 h, ~1 GB RAM | ~9 h, ~3–4 GB RAM |
 | Export to LAVA | ~20 min | ~75 min |
 

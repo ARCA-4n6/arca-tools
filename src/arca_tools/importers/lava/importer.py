@@ -2,7 +2,7 @@
 """LAVA output folder (iLEAPP/ALEAPP and other LEAPPs, LAVA schema v2) -> ARCA v0.1 package.
 
 Usage: arca-import-lava <lava folder> <out.arca> --schemas <arca-spec>/schemas/0.1
-                        [--files all|referenced] [--validate] [--no-index] [--workers N]
+                        [--files all|referenced] [--validate] [--workers N]
                         [--title TEXT] [--operator NAME] [--device-id ID] [--device-label TEXT] [--evidence-ref REF]
                         [--types TYPE,TYPE] [--app NAME] [--artifact NAME] [--app-aliases FILE]
 
@@ -136,7 +136,7 @@ def media_line(item) -> dict:
 
 
 def import_lava(folder: Path, out: Path, schemas: Path, files: str = "all", validate: bool = False,
-                index: bool = True, title: str | None = None, operator: str | None = None, device_id: str = "dev-01",
+                title: str | None = None, operator: str | None = None, device_id: str = "dev-01",
                 device_label: str | None = None, evidence_ref: str | None = None, workers: int = 0,
                 progress=print, sel: selection.Selection | None = None) -> dict:
     t0 = time.time()
@@ -159,7 +159,7 @@ def import_lava(folder: Path, out: Path, schemas: Path, files: str = "all", vali
     demoted: dict[str, int] = {}
     with PackageWriter(out, schemas, title=title or f"LAVA import {src.dir.name}", plugin=PLUGIN, tool=src.tool,
                        host=HOST, inputs=inputs, devices=[device], operator=operator, validate=validate,
-                       index=index, workers=workers, selection=sel) as w:
+                       workers=workers, selection=sel) as w:
         if lazy:
             msg = "selection: only media of the records taken are stored; --files has no effect"
             progress(msg)
@@ -176,7 +176,7 @@ def import_lava(folder: Path, out: Path, schemas: Path, files: str = "all", vali
                 stored[item_id] = None
                 return None
             size = path.stat().st_size
-            sha = w.add_file(lambda: open(path, "rb"), size, item[3] or None)
+            sha = w.add_file(lambda: open(path, "rb"), size)
             w.add_file_name(dict(media_line(item), sha256=sha, size=size))
             stored[item_id] = sha
             return sha
@@ -276,8 +276,7 @@ def main(argv=None) -> int:
     ap.add_argument("--schemas", type=Path, required=True, help="<arca-spec>/schemas/0.1")
     ap.add_argument("--files", choices=["all", "referenced"], default="all")
     ap.add_argument("--validate", action="store_true",
-                    help="validate every record against the JSON Schemas at commit (optional, spec 8.5)")
-    ap.add_argument("--no-index", action="store_true", help="do not write the optional position index index.sqlite")
+                    help="validate every record against the JSON Schemas at commit (optional, spec 9)")
     ap.add_argument("--workers", type=int, default=None,
                     help="worker processes; default: CPUs minus one with --validate, else 0")
     ap.add_argument("--title")
@@ -293,7 +292,7 @@ def main(argv=None) -> int:
         print(f"error: {e}", file=sys.stderr)
         return 2
     try:
-        stats = import_lava(a.lava, a.out, a.schemas, a.files, a.validate, not a.no_index, a.title, a.operator,
+        stats = import_lava(a.lava, a.out, a.schemas, a.files, a.validate, a.title, a.operator,
                             a.device_id, a.device_label, a.evidence_ref,
                             a.workers if a.workers is not None else
                             (max(0, (os.cpu_count() or 1) - 1) if a.validate else 0), sel=sel)

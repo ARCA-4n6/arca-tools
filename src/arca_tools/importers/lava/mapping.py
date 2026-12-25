@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""LAVA rows -> ARCA v0.1 records (spec 8.4 importer output).
+"""LAVA rows -> ARCA v0.1 records (spec section 5).
 
 The mapping only reads one artifact description from _lava_data.lava and its rows as dicts, so it is independent of
 how the rows are read. Every row is kept complete in `raw` (blobs as base64).
