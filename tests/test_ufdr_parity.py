@@ -171,6 +171,15 @@ def test_embedded_messages(pkgs):
     assert threads["embedded, chat named"]["id"] == "embedded@chat.example.invalid"   # database.db names the chat
 
 
+# 5b. quoted message: reply_to from QuotedMessageData.OriginalMessageID on both routes --------------------------------
+def test_reply_to_from_quoted_message(pkgs):
+    (px, _), (pd, _) = pkgs["xml"], pkgs["db"]
+    for pkg in (px, pd):
+        (parent,) = [r for r in records(pkg) if r.get("text") == "parent with embedded"]
+        assert parent["attrs"]["reply_to"] == "quoted-original-0001"
+        assert {r["attrs"].get("reply_to") for r in records(pkg) if r["type"] == "message"} == {None, "quoted-original-0001"}
+
+
 # 6. thread id with control characters ------------------------------------------------------------------------------
 def test_thread_id_with_control_characters(pkgs):
     (px, _), (pd, _) = pkgs["xml"], pkgs["db"]

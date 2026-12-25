@@ -17,12 +17,16 @@ uses them. All test data is synthetic.
 | `arca_tools/importers/ufdr/importer.py` | CLI: UFDR → ARCA package. |
 | `arca_tools/importers/lava/mapping.py` | LAVA rows → ARCA records: conversation views → `message`, a documented table for calls, contacts, web history, app usage and locations, everything else → `other`. |
 | `arca_tools/importers/lava/importer.py` | CLI: LAVA folder (output of iLEAPP, ALEAPP and the other LEAPPs) → ARCA package. |
+| `arca_tools/importers/axiom/reader.py` | Read-only reader for a Magnet AXIOM case or portable case: `Case.mfdb` and the `.attachments` files, with their `-wal` files applied. |
+| `arca_tools/importers/axiom/mapping.py` | AXIOM hits → ARCA records, by the language-free field content types. |
+| `arca_tools/importers/axiom/importer.py` | CLI: AXIOM case → ARCA package. |
 | `arca_tools/importers/common.py` | Minimum rules shared by the importers (see Mapping). |
 | `arca_tools/exporters/lava.py` | CLI: ARCA package → LAVA folder (`_lava_artifacts.db`, `_lava_data.lava`, `media/`). |
 | `arca_tools/exporters/ufdr.py` | CLI: ARCA package → UFDR container for programs that read Cellebrite UFDR reports. Marked as converted. |
 | `tools/make_synthetic_ufdr.py` | Writes synthetic UFDR files for tests and load measurements, with the same content in `report.xml` and `database.db`. |
 | `tools/pgdump_writer.py` | Minimal pg_dump custom-format writer for the synthetic UFDRs (tests need no PostgreSQL). |
 | `tools/make_synthetic_lava.py` | Writes a synthetic LAVA folder with the forms seen in real ALEAPP output. |
+| `tools/make_synthetic_axiom.py` | Writes a synthetic AXIOM case (`-wal` rows, two devices, segmented and incomplete attachments). |
 | `tests/` | End-to-end tests (pytest). |
 
 ## Use
@@ -39,6 +43,8 @@ arca-import-ufdr case.ufdr case.arca --schemas <arca-spec>/schemas/0.1 [--valida
                  [--files all|referenced] [--source auto|db|xml] [--temp-dir DIR] [selection]
 arca-import-lava <LAVA folder> case.arca --schemas <arca-spec>/schemas/0.1 [--validate]
                  [--files all|referenced] [--device-label TEXT] [--evidence-ref REF] [selection]
+arca-import-axiom <case folder | portable case folder | Case.mfdb> case.arca --schemas <arca-spec>/schemas/0.1
+                 [--validate] [--temp-dir DIR] [--allow-unknown-schema] [--evidence-ref REF] [selection]
 arca-validate --full --schemas <arca-spec>/schemas case.arca
 arca-list case.arca [selection]
 arca-export-lava case.arca case_lava [--operator NAME] [--target-description TEXT] [--no-media] [selection]
@@ -87,7 +93,7 @@ arca-export-lava case.arca messenger_lava --types message --app messenger
 
 **Recommended:** import everything once, then export only what is needed. The package stays complete, the
 selection is stated in the export receipt (`selection.criteria`), and another selection needs no new import. An
-import with a selection (same options on `arca-import-ufdr` and `arca-import-lava`) gives the same record ids, but
+import with a selection (same options on `arca-import-ufdr`, `arca-import-lava` and `arca-import-axiom`) gives the same record ids, but
 the package is incomplete for good: its run entry states the selection (arca-spec section 3) and `arca-validate`
 reports it as `run.partial`. Use it only when the full package does not fit.
 
@@ -250,9 +256,35 @@ rules are in the docstring of `src/arca_tools/importers/lava/mapping.py`. In sho
   Messages attachment parts. The ALEAPP source of version 2026.5.2-dev itself was not checked.
 - Android SDK documentation: `CallLog.Calls.TYPE` and `UsageEvents.Event` constants.
 
+## AXIOM import
+
+Checked on AXIOM 10.6.0.51501, case schema 5.22 (`db_setting` `case_schema_version` 5, `case_schema_minor_version`
+22), on a portable case and the full case it came from (2026-12-25). Another case schema version is refused unless
+`--allow-unknown-schema` is given. The rules are in the docstrings of `src/arca_tools/importers/axiom/`. In short:
+
+- A case and its portable case have the same tables and hit ids; the folder, the portable case folder, its
+  `Case Files` folder or `Case.mfdb` can be given. `Case.mfdb` and the `.attachments` files are opened with
+  `mode=ro`, so that SQLite applies their `-wal` files (AXIOM leaves non-empty ones; in the checked case the `-wal`
+  held rows that `Case.mfdb` lacks). SQLite writes to the `-shm` files for this. `--temp-dir DIR` reads from a copy
+  instead, deleted afterwards. Only `Case.mfdb` is hashed: it is the input of every record id.
+- Every hit is one record, `Case.mfdb;hit=<hit_id>`, kept complete in `raw`; hits are never merged (AXIOM's Android
+  Messages and Android SMS/MMS stay separate records, arca-spec 6.4).
+- Fields are mapped by `fragment_content_type`, which does not depend on the language of the AXIOM user interface;
+  the field name only where the content type does not tell fields apart (e.g. Sender and Sender Name).
+- One device per evidence item; a hit whose locations do not lie under one evidence item goes to the device
+  `unassigned`.
+- Messages, calls, contacts, media, locations, web history, app usage and Google Play searches have a core type;
+  refined results (artifact group `Refined Results`) and everything else are `other`, refined results marked with
+  `x-axiom.derived`. Direction, status and deleted come only from a field that states them; AXIOM's read flag (Read,
+  Unread) is no status. Times are AXIOM's `unix_timestamp_ms` (the field names state UTC); 0 is AXIOM's empty time;
+  local-time fields keep their text with `tz_assumed` unknown.
+- Attachments are stored byte-identical, joined from their segments in `sequence` order. An attachment without
+  content, with a missing segment, or with AXIOM's placeholder `EXTERNAL` (content not copied into a full case) is a
+  missing file. A media hit without content for its main file is `other` (the `media` schema requires that file).
+
 ## Mapping
 
-Shared by both importers (`src/arca_tools/importers/common.py`), following arca-spec section 5.2:
+Shared by the importers (`src/arca_tools/importers/common.py`), following arca-spec section 5.2:
 
 - Incomplete items keep their type: a message without text, a call without time or number, a contact without name
   and a location without time stay `message`, `call`, `contact` and `location`; `arca-validate` reports them as

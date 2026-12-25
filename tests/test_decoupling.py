@@ -138,3 +138,50 @@ def test_ufdr_export_falls_back_to_common_fields(package, tmp_path, monkeypatch,
     assert sum(n for k, n in before["models"].items() if k not in core) + sum(demoted.values()) == \
         after["skipped_types"]["other"] - before["written_as_device_info"]
     assert core <= set(after["models"])
+
+
+# AXIOM: a third tool needs nothing but its importer; both exporters ignore its x- fields and raw ----------------------
+@pytest.fixture(scope="module")
+def axiom_package(arca_spec, tmp_path_factory) -> Path:
+    from arca_tools.importers.axiom.importer import import_axiom
+    from test_axiom import make_axiom
+    d = tmp_path_factory.mktemp("decoupling-axiom")
+    make_axiom(d / "case")
+    import_axiom(d / "case", d / "p.arca", arca_spec / "schemas" / "0.1", progress=lambda m: None)
+    return d / "p.arca"
+
+
+def rename_axiom(value):
+    return json.loads(json.dumps(value).replace("x-axiom.", "x-axiom.renamed_"))
+
+
+@pytest.mark.parametrize("change", [rename_axiom, change_raw])
+def test_lava_export_does_not_depend_on_axiom(axiom_package, tmp_path, monkeypatch, change):
+    from arca_tools.exporters import lava
+    lava.export(axiom_package, tmp_path / "before", progress=lambda m: None)
+    for name in ("records", "file_names"):
+        original = getattr(lava.ArcaPackage, name)
+        monkeypatch.setattr(lava.ArcaPackage, name, lambda self, original=original: map(change, original(self)))
+    lava.export(axiom_package, tmp_path / "after", progress=lambda m: None)
+    before, after = rows(tmp_path / "before"), rows(tmp_path / "after")
+    assert sum(map(len, before.values())) == 10
+
+    def plain(tables):   # passed-through content may differ in names (rename) or as a whole (raw), nothing else
+        text = json.dumps({t: [{k: v for k, v in r.items() if not (change is change_raw and k == "raw")} for r in rs]
+                           for t, rs in tables.items()})
+        return json.loads(text.replace("x-axiom.renamed_", "x-axiom."))
+    assert plain(after) == plain(before)
+    assert after != before   # the change did reach the export
+
+
+@pytest.mark.parametrize("change", [rename_axiom, change_raw])
+def test_ufdr_export_does_not_depend_on_axiom(axiom_package, tmp_path, monkeypatch, change):
+    from arca_tools.exporters import ufdr
+    before = ufdr.export(axiom_package, tmp_path / "before")
+    for name in ("records", "file_names"):
+        original = getattr(ufdr.ArcaPackage, name)
+        monkeypatch.setattr(ufdr.ArcaPackage, name, lambda self, original=original: map(change, original(self)))
+    after = ufdr.export(axiom_package, tmp_path / "after")
+    assert ufdr_models(tmp_path / "after") == ufdr_models(tmp_path / "before")
+    assert after["models"] == before["models"] and after["skipped_types"] == before["skipped_types"]
+    assert {"InstantMessage", "Call", "Contact"} <= set(before["models"])

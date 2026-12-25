@@ -22,7 +22,8 @@ message (InstantMessage, standalone or inside a Chat)
   link column). report.xml does not give them a chat, so no thread there.
 - service = Source in lowercase; status from Status (Read, Sent, Delivered, Failed, Pending, Draft; else
   unknown); deleted from the model attribute deleted_state (Deleted -> true, Intact -> false, else null);
-  source_message_id = Identifier.
+  source_message_id = Identifier; reply_to = OriginalMessageID of a QuotedMessageData in MessageExtraData (report.xml
+  InstantMessage.MessageExtraData; database.db InstantMessageExtraDatas), the id of the quoted message as stored.
 - files: every Attachment with file_id (tagged file) or attachment_extracted_path -> role attachment.
 call
 - times: TimeStamp -> role x-ufed.timestamp. Whether UFED's TimeStamp of a call is its start is not
@@ -372,6 +373,16 @@ def app_name(m: dict, source: str | None = None) -> str | None:
     return value if value and value.strip() else None
 
 
+def reply_to(m: dict) -> str | None:
+    """OriginalMessageID of the first QuotedMessageData of a message (the message it quotes), else None."""
+    extra = m.get("multi_models", {}).get("MessageExtraData", [])
+    one = m.get("models", {}).get("MessageExtraData")
+    for x in [*extra, *([one] if one else [])]:
+        if x.get("type") == "QuotedMessageData" and f(x, "OriginalMessageID"):
+            return f(x, "OriginalMessageID")
+    return None
+
+
 class Mapper:
     """Turns models into records. `resolve_file(file_id, local_path)` returns a stored sha256 or None;
     `describe_file(file_id)` returns what the tagged file says about a file without content (name, original_path)
@@ -432,7 +443,7 @@ class Mapper:
         attrs = {"direction": direction, "service": source.lower() if source else None,
                  "app_name": app_name(m, source),
                  "kind": kind, "thread": thread,
-                 "source_message_id": f(m, "Identifier"),
+                 "source_message_id": f(m, "Identifier"), "reply_to": reply_to(m),
                  "status": MSG_STATUS.get((status or "").lower(), "unknown" if status else None),
                  "deleted": deleted(m), "subject": f(m, "Subject"),
                  "source_artifact": chat["attrs"].get("type") if chat else m["type"],

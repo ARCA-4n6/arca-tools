@@ -31,7 +31,8 @@ Test cases (on request):
   group with name, owner not stated (no IsPhoneOwner), no parties at all (CONVERSATIONS).
 --file-meta: an image with MediaAttributes (report.xml items of section File, one repeated) and a <RelatedNodes>
   file inside it whose items and timestamps carry the same names.
---chat-links: a chat linked by Chats.PaId, a chat Id with control characters, embedded messages (chat_links).
+--chat-links: a chat linked by Chats.PaId, a chat Id with control characters, embedded messages, a quoted
+message (chat_links).
 As in the real file, a chat's Account and ChatType follow its Messages in report.xml, and every tagged file has the
 item CoreFileSystemFileSystemNodeFilePath (database: Nodes.FullPath).
 
@@ -259,7 +260,7 @@ def chat_links(g: Gen, models: list, owner: str) -> None:
     PaId other than its Id; its messages name the PaId in InstantMessages.ChatId. (2) a chat whose Id holds control
     characters: kept in database.db, written as "_" in report.xml. (3) a message with two embedded messages
     (report.xml: EmbeddedInstantMessage; database.db: rows with IsEmbeddedOnly true and no link to the parent): one
-    whose ChatId names the chat, one whose ChatId names nothing."""
+    whose ChatId names the chat, one whose ChatId names nothing. (4) the parent of (3) quotes a message."""
     start = BASE_TIME + datetime.timedelta(days=60)
     bool_t = {"IsEmbeddedOnly": "boolean"}
 
@@ -293,8 +294,16 @@ def chat_links(g: Gen, models: list, owner: str) -> None:
     chat_id, parent = g.uuid(), g.uuid()
     e1 = message(g.uuid(), chat_id, "embedded, chat named", 10, embedded_only="t")
     e2 = message(g.uuid(), g.uuid(), "embedded, chat not named", 11, embedded_only="t")
+    # (4) the parent also quotes a message: QuotedMessageData with OriginalMessageID (report.xml MessageExtraData,
+    # database.db InstantMessageExtraDatas)
+    quote, _ = g.model("InstantMessageExtraDatas", "QuotedMessageData",
+                       [("OriginalMessageID", "String", "quoted-original-0001")],
+                       db_extra={"InstantMessageDtoId": parent, "Discriminator": "QuotedMessageDataDto"},
+                       model_table=False)
     msgs = [message(parent, chat_id, "parent with embedded", 12,
                     '<multiModelField name="EmbeddedInstantMessage" type="InstantMessage">' + e1 + e2
+                    + "</multiModelField>"
+                    + '<multiModelField name="MessageExtraData" type="QuotedMessageData">' + quote
                     + "</multiModelField>")]
     chat(chat_id, "embedded@chat.example.invalid", "embedded@chat.example.invalid", msgs, chat_id)
 

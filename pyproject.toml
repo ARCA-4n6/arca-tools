@@ -14,6 +14,7 @@ dependencies = ["arca-validate"]   # from arca-spec (tools/arca_validate); not o
 [project.scripts]
 arca-import-ufdr = "arca_tools.importers.ufdr.importer:main"
 arca-import-lava = "arca_tools.importers.lava.importer:main"
+arca-import-axiom = "arca_tools.importers.axiom.importer:main"
 arca-export-lava = "arca_tools.exporters.lava:main"
 arca-list = "arca_tools.listing:main"
 arca-export-ufdr = "arca_tools.exporters.ufdr:main"
