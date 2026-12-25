@@ -305,7 +305,9 @@ Shared by the importers (`src/arca_tools/importers/common.py`), following arca-s
     have no `sources[]`. Media: the path of the file.
   - LAVA: the columns `source_file` and `source_files` of the row, else the `source_path` of the artifact, which can name
     several files read for the whole artifact.
-  - The exporters do not write `sources[]` yet.
+  - Both exporters write it: LAVA into the columns `Source File` and `Source Position` of every table, UFDR into
+    `<extraInfos>` of the model (file, tables, offset). UFED has no place for a row or a position in words; the id map
+    names them in `not_in_ufdr`.
 
 The UFDR rules and their reasons are in the docstring of `src/arca_tools/importers/ufdr/mapping.py`. In short:
 

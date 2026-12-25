@@ -2,6 +2,7 @@
 """AXIOM importer on a synthetic case (tools/make_synthetic_axiom.py): -wal rows, devices, segmented and incomplete
 attachments, the EXTERNAL placeholder, unknown artifacts, refined results, schema versions, temporary copies."""
 import hashlib
+import re
 import subprocess
 import sys
 import zipfile
@@ -102,7 +103,8 @@ def test_media_external_placeholder_and_local_time(package):
     assert local["tz_assumed"] == "unknown" and local["utc"] is None
     ext = recs[13]   # image is the EXTERNAL placeholder: not stored, so no media record
     assert ext["type"] == "other" and ext["attrs"]["x-arca-tools.intended_type"] == "media"
-    assert ext["missing_files"] == [{"role": "self", "reason": "not_in_source", "mime": "image/jpeg"}]
+    assert ext["missing_files"] == [{"role": "self", "reason": "not_in_source", "mime": "image/jpeg",
+                                     "original_path": "phone-a.zip\\DCIM\\IMG_0001.jpg"}]
     assert all(stored(pkg, f["sha256"]) != b"EXTERNAL" for f in ext["files"])
 
 
@@ -140,7 +142,7 @@ def test_file_names(package):
     assert byname["IMG_0001.jpg"]["original_path"] == "phone-a.zip\\DCIM\\IMG_0001.jpg"
     assert byname["IMG_0001.jpg"]["mime"] == "image/jpeg" and byname["IMG_0001.jpg"]["device_id"] == "dev-01"
     constructed = [ln for ln in lines if ln.get("x-axiom.name_constructed")]
-    assert constructed and all(ln["name"].startswith("hit-") for ln in constructed)
+    assert constructed and all(re.fullmatch(r"hit-.+\.\w+", ln["name"]) for ln in constructed)
 
 
 def test_unknown_schema_refused(arca_spec, tmp_path):

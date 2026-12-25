@@ -61,7 +61,7 @@ def test_same_records_both_ways(arca_spec, both):
 
 
 def test_same_lava_export(arca_spec, both, tmp_path):
-    """The unchanged exporter gives the same LAVA tables from both packages (raw and read_from aside)."""
+    """The unchanged exporter gives the same LAVA tables from both packages (raw, read_from and sources aside)."""
     from arca_tools.exporters.lava import export
     _, out = both
     tables = {}
@@ -77,7 +77,8 @@ def test_same_lava_export(arca_spec, both, tmp_path):
                 names = [c[0] for c in cur.description]
                 for r in cur:
                     d = dict(zip(names, r))
-                    d.pop("raw", None)
+                    for only_db in ("raw", "source_file", "source_position"):   # sources[] only from the database
+                        d.pop(only_db, None)
                     rows[(a["name"], d["arca_record_id"])] = d
         tables[s] = rows
     assert tables["xml"].keys() == tables["db"].keys()

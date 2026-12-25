@@ -48,7 +48,7 @@ e3943c8, column names checked on 2026.5.2-dev output):
   path, size, MIME type from Message Type), see MISSING_FILE_COLUMNS.
 - SMS, MMS and the combined table hold the same messages; each is kept as its own record (spec 6.4).
 
-sources (spec 6.5): the columns source_file (path) and source_files (one path, or several in one text -> position, as
+sources (spec 6.5): the columns source_file (path, or one per line) and source_files (one path, or several in one text -> position, as
 stored) of the row, where the artifact has them and they are filled; else source_path of the artifact in
 _lava_data.lava, one entry per line. The latter are the files the LEAPP read for the whole artifact.
 
@@ -65,9 +65,9 @@ import datetime
 import json
 import re
 
-from arca_tools.importers.common import evidence_source, missing_file, with_sources
+from arca_tools.importers.common import evidence_source, file_ref, missing_file, with_sources
 
-PLUGIN = {"name": "lava-importer", "version": "0.2.0"}   # 0.2.0: sources[]
+PLUGIN = {"name": "lava-importer", "version": "0.3.0"}   # 0.3.0: original_path in files[]
 PHONE_RE = re.compile(r"^\+?[\d\s()./-]{5,}$")
 HTML_TAG_RE = re.compile(r"<[^>]*>")
 DUR_RE = re.compile(r"^(?:(\d+)\.)?(\d{1,2}):(\d{2}):(\d{2})(?:\.(\d+))?$")
@@ -205,7 +205,7 @@ class Artifact:
 
 class Mapper:
     """Turns LAVA rows into records. `resolve_media(ref)` returns the sha256 of a stored file or None;
-    `describe_media(ref)` returns what the media item says about a file that is not stored (name, original_path,
+    `describe_media(ref)` returns what the media item says about a file (name, original_path,
     mime) or None if the reference has no media item. `mms_parts` maps a Stored Path of get_sms_mms_attachments to
     that attachment row (for the Body rule of SMS/MMS)."""
 
@@ -253,9 +253,10 @@ class Mapper:
                 for ref in self.media_refs(row.get(c)):
                     sha = self.resolve_media(str(ref))
                     if sha is not None:
-                        if sha not in seen:
-                            seen.add(sha)
-                            out.append({"sha256": sha, "role": role or x_role(c)})
+                        path = (self.describe_media(str(ref)) or {}).get("original_path")
+                        if (sha, path) not in seen:
+                            seen.add((sha, path))
+                            out.append(file_ref(sha, role or x_role(c), path))
                         continue
                     self.warnings.append(f"{a.table}: media file not in the LAVA folder")
                     info = self.describe_media(str(ref))
@@ -295,8 +296,8 @@ class Mapper:
         out = []
         for row in rows:
             one, several = text(row.get("source_file")), text(row.get("source_files"))
-            if one:
-                out.append(evidence_source(one))
+            if one:   # several lines: a LAVA folder written by arca-export-lava
+                out += [evidence_source(p) for p in one.splitlines()]
             if several:   # the separator differs between artifacts, so the text is not split
                 out.append(evidence_source(position=several) if re.search(r"[;,\n]", several)
                            else evidence_source(several))

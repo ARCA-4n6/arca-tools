@@ -58,6 +58,12 @@ Rules for mapped records:
 - Fields with a fixed list of words in UFED (enumerations) are only written when the word is known; other words are
   listed in the map file. It is not known how Cellebrite programs react to a word they do not know.
 - IsPhoneOwner comes from is_self, for the sender otherwise from the direction; left out if neither says so.
+- sources (where in the evidence the record was read from, arca-spec 6.5), for raw and mapped records alike: one
+  <extraInfo type="model" id=<model id>> with a <nodeInfo> per file: id (of the tagged file with that path, if there is
+  one), name, path, tableName (several with a comma) and offset; empty if not stated. Attributes as seen in a real
+  report.xml 8.5 (2026-12-25). Entries with the same path and offset are one <nodeInfo>. UFED has no place for the row,
+  the position in words and an entry without a path; they are named in not_in_ufdr of the map file (sources.row,
+  sources.position, sources without path). For media the path of the tagged file says it; anything else is named there.
 - missing_files (named by the source, not delivered) become an Attachment without file_id.
 - deleted true/false/null -> deleted_state Deleted/Intact/Unknown. decoding_confidence is left out: the source made no
   such statement.
@@ -86,7 +92,10 @@ from arca_tools import selection as sel_module
 from arca_tools.exporters.lava import (CHUNK, RECEIPT_NAME, RECORD_LIST_NAME, ArcaPackage, ExportTrail,
                                        write_receipt)
 
-NAME, VERSION = "arca-to-ufdr", "0.1.2"
+NAME, VERSION = "arca-to-ufdr", "0.2.2"   # 0.2.0: sources[] as extraInfos
+# files.jsonl line of a files[] entry: the same content can be at several places, so the line with the path of the entry
+# comes first (an entry without a path: a line without one)
+OWN_LINE = "WHERE sha256=? ORDER BY run_id<>?, json_extract(line, '$.original_path') IS NOT ?, {} seq LIMIT 1"
 NS = "http://pa.cellebrite.com/report/2.0"
 REPORT_VERSION = "5.0.0.0"
 EXTRACTION_TYPE = "AdvancedLogical"
@@ -165,6 +174,13 @@ class Xml:
 
     def text(self, s) -> str:
         return (self.clean(s).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\r", "&#13;"))
+
+    def cdata(self, s) -> str:
+        """Text in CDATA, as UFED writes item values; "]]>" is split over two sections. A carriage return would be lost
+        in CDATA (XML line-end handling), so such a text is escaped instead."""
+        if "\r" in str(s):
+            return self.text(s)
+        return "<![CDATA[" + self.clean(s).replace("]]>", "]]]]><![CDATA[>") + "]]>"
 
     def attrs(self, d: dict) -> str:
         return "".join(f' {k}="{self.text(v).translate(ATTR_ESCAPES)}"' for k, v in d.items() if v is not None)
@@ -283,10 +299,33 @@ def related_files(fd: dict) -> list[dict]:
     return [r for r in found if is_file(r) and _texts(r.get("times"))] if isinstance(found, list) else []
 
 
+def device_path(path: str) -> str:
+    """The path with "/" between the folders, as UFED writes it: Cellebrite Reader shows a path with backslashes as one
+    long file name. A path whose first separator is "/" stays as it is; there a backslash is part of a name."""
+    sep = re.search(r"[\\/]", path)
+    return path.replace("\\", "/") if sep and sep[0] == "\\" else path
+
+
+def base_name(path: str) -> str:
+    return device_path(path).rsplit("/", 1)[-1]
+
+
+FILE_ATTR_ORDER = ("fs", "fsid", "path", "name", "size", "id", "extractionId", "deleted", "embedded", "isrelated")
+
+
+def file_attrs(base: dict, extra: dict | None = None) -> dict:
+    """Attributes of a <file> in the order of a real UFDR; attributes a UFED file brought along replace the base ones
+    and the rest follow."""
+    merged = {**base, **(extra or {})}
+    return {**{k: merged[k] for k in FILE_ATTR_ORDER if k in merged},
+            **{k: v for k, v in merged.items() if k not in FILE_ATTR_ORDER}}
+
+
 def spaced(xml: str) -> str:
     """A line break after every tag that another tag follows; an element without content stays as it is. Cellebrite
-    Reader showed no content of files without line breaks (tested 2026-12-25)."""
-    xml = re.sub(r"<(\w+)[^<>]*></\1>|>(?=<)", r"\g<0>\n", xml)
+    Reader showed no content of files without line breaks (tested 2026-12-25). A CDATA section stays on the line of its
+    element, otherwise the line break would become part of the value."""
+    xml = re.sub(r"<(\w+)[^<>]*></\1>|(?<!\]\])>(?=<(?!!\[CDATA\[))", r"\g<0>\n", xml)
     return xml + "\n" if xml.endswith(">") else xml
 
 
@@ -308,6 +347,7 @@ class Exporter:
             CREATE TABLE model (seq INTEGER PRIMARY KEY, mtype TEXT, xml TEXT);
             CREATE TABLE chat (key TEXT PRIMARY KEY, seq INTEGER, head TEXT, tail TEXT, mapped INTEGER);
             CREATE TABLE msg (seq INTEGER PRIMARY KEY, chat TEXT, xml TEXT);
+            CREATE TABLE source (seq INTEGER PRIMARY KEY, model_id TEXT, run_id TEXT, path TEXT, tables TEXT, pos TEXT);
             CREATE TABLE participant (chat TEXT, value TEXT, xml TEXT, PRIMARY KEY (chat, value));
         """)
 
@@ -327,6 +367,47 @@ class Exporter:
             out.append({"id": n, "name": name, "isCustomName": "True", "type": EXTRACTION_TYPE, "deviceName": label,
                         "fullName": label, "index": n, "IsPartialData": "False"})
         return out
+
+    # --- sources in the evidence --------------------------------------------------------------------------------
+
+    def add_sources(self, rec: dict, mid: str, run) -> list[str]:
+        """Keep the sources of a model for <extraInfos>; returns the names of what UFED has no place for."""
+        nodes: dict[tuple, list] = {}   # (path, offset) -> tables
+        lost = set()
+        for s in rec.get("sources") or ():
+            lost.update(f"sources.{k}" for k in ("row", "position") if s.get(k))
+            if not s.get("path"):
+                lost.add("sources without path")
+                continue
+            tables = nodes.setdefault((s["path"], s.get("offset")), [])
+            tables += [t for t in s.get("tables") or () if t not in tables]
+        self.db.executemany("INSERT INTO source(model_id, run_id, path, tables, pos) VALUES (?,?,?,?,?)", [
+            (mid, run, path, ",".join(tables), "" if offset is None else str(offset))
+            for (path, offset), tables in nodes.items()])
+        return sorted(lost)
+
+    def media_sources_lost(self, rec: dict, fid: str) -> list[str]:
+        """A tagged file states its own path; every other source of a media record has no place in UFED."""
+        line = self.db.execute("SELECT line FROM file WHERE file_id=?", (fid,)).fetchone()
+        path = json.loads(line[0]).get("original_path") if line else None
+        return ["sources"] if any(s != {"path": path} for s in rec.get("sources") or ()) else []
+
+    def sources_xml(self):
+        x, last = self.xml, None
+        self.db.execute("CREATE INDEX file_original ON file(json_extract(line, '$.original_path'))")
+        for mid, run, path, tables, pos in self.db.execute(
+                "SELECT model_id, run_id, path, tables, pos FROM source ORDER BY seq"):
+            row = self.db.execute("SELECT file_id FROM file WHERE json_extract(line, '$.original_path')=? AND run_id IS ? "
+                                  "ORDER BY seq LIMIT 1", (path, run)).fetchone()
+            if mid != last:
+                yield ("</sourceInfo></extraInfo>\n" if last is not None else "") \
+                    + f"<extraInfo{x.attrs({'type': 'model', 'id': mid})}><sourceInfo>"
+                last = mid
+            yield "<nodeInfo" + x.attrs({"id": row[0] if row else new_id("node", run, path),
+                                         "name": base_name(path), "path": device_path(path), "tableName": tables,
+                                         "offset": pos}) + " />"
+        if last is not None:
+            yield "</sourceInfo></extraInfo>\n"
 
     # --- files -------------------------------------------------------------------------------------------------
 
@@ -365,9 +446,12 @@ class Exporter:
 
     @staticmethod
     def free_path(line: dict, sha: str, taken: dict) -> str:
-        name = BAD_NAME.sub("_", line.get("name") or sha).rstrip(". ")[-120:] or sha
+        name = BAD_NAME.sub("_", base_name(line.get("name") or "") or sha).rstrip(". ")[-120:] or sha
         stem, ext = os.path.splitext(name)
         mime = line.get("mime") or mimetypes.guess_type(name)[0] or ""
+        if not ext and line.get("mime"):   # programs choose the viewer by the extension
+            ext = mimetypes.guess_extension(line["mime"]) or ""
+            name = stem + ext
         category = {"image": "Image", "video": "Video", "audio": "Audio"}.get(mime.split("/")[0]) or next(
             (c for c, exts in CATEGORY_EXT.items() if ext.lower() in exts), "Uncategorized")
         for candidate in (name, f"{stem}_{sha[:12]}{ext}", f"{sha}{ext}"):
@@ -409,10 +493,9 @@ class Exporter:
                 self.db.execute("UPDATE file SET media=? WHERE seq=?", (json.dumps(media), row[0]))
                 return fid, "raw", {}
         row = None
-        for ref in rec.get("files") or ():   # the same content can be there under several names
-            row = row or self.db.execute(
-                "SELECT seq, file_id FROM file WHERE sha256=? ORDER BY run_id<>?, media IS NOT NULL, seq LIMIT 1",
-                (ref["sha256"], run)).fetchone()
+        for ref in rec.get("files") or ():
+            row = row or self.db.execute(f"SELECT seq, file_id FROM file {OWN_LINE.format('media IS NOT NULL,')}",
+                                         (ref["sha256"], run, ref.get("original_path"))).fetchone()
         if row is None:
             return None
         take = lambda key: a.pop(key, None)   # noqa: E731
@@ -464,27 +547,36 @@ class Exporter:
                     times += f"<timestamp{stamp}>{v}</timestamp>"
                 else:
                     self.times_without_utc += not t.get("utc")
-            items = {"Tags": local.split("/")[1] if local.count("/") > 1 else None, **media["items"],
-                     "Local Path": local.replace("/", "\\"), "SHA256": sha, "MD5": md5}
-            attrs = {"fs": fs, "fsid": new_id("fs", run, dev, fs), "path": line.get("original_path") or line["name"],
-                     "size": line["size"], "deleted": deleted, "embedded": "false", "isrelated": "False",
-                     **media["attrs"], "id": fid, "extractionId": ext}
+            items = {"Local Path": local.replace("/", "\\"), "SHA256": sha, "MD5": md5,
+                     "Tags": local.split("/")[1] if local.count("/") > 1 else None, **media["items"]}
+            path = device_path(line.get("original_path") or line["name"])
+            raw_file = "id" in media["attrs"]   # attributes of a UFED <file>, kept as UFED wrote them
+            attrs = file_attrs({"fs": fs, "fsid": new_id("fs", run, dev, fs), "path": path,
+                                "name": None if raw_file else line.get("name") or base_name(path),
+                                "size": line["size"], "id": fid, "extractionId": ext, "deleted": deleted,
+                                "embedded": "false", "isrelated": "False"}, media["attrs"])
             yield self.file_xml(attrs, times, items, media.get("related") or ())
         for fid, path, run, dev, ufed_ext in self.db.execute("SELECT * FROM absent ORDER BY rowid"):
             ext = self.extraction(run, dev, ufed_ext) if ufed_ext is not None else None
-            yield self.file_xml({"fs": "ARCA", "fsid": new_id("fs", run, dev, "ARCA"), "path": path, "id": fid,
-                                 "extractionId": ext, "deleted": "Unknown", "embedded": "false",
-                                 "isrelated": "False"}, "", {})
+            path = device_path(path)
+            yield self.file_xml(file_attrs({"fs": "ARCA", "fsid": new_id("fs", run, dev, "ARCA"), "path": path,
+                                            "name": base_name(path), "id": fid, "extractionId": ext,
+                                            "deleted": "Unknown", "embedded": "false", "isrelated": "False"}), "", {})
 
     def file_xml(self, attrs: dict, times: str, items: dict, related=()) -> str:
+        """One <file> as UFED writes it (real UFDR, reportVersion 8.5, 2026-12-25): items with systemtype and CDATA,
+        and <accessInfo /> for a file without times. Cellebrite Reader dropped the following files after an
+        <accessInfo></accessInfo> (tested 2026-12-25)."""
         x, sections = self.xml, {"File": "", "MetaData": ""}
         for name, values in items.items():
             for v in values if isinstance(values, list) else [values]:
                 if v not in (None, ""):
                     section = "MetaData" if name.startswith(METADATA_ITEMS) else "File"
-                    sections[section] += f"<item{x.attrs({'name': name})}>{x.text(v)}</item>"
+                    stype = "System.Int64" if isinstance(v, int) and not isinstance(v, bool) else "System.String"
+                    sections[section] += f"<item{x.attrs({'name': name, 'systemtype': stype})}>{x.cdata(v)}</item>"
         inner = "".join(self.related_xml(r) for r in related)
-        return (f"<file{x.attrs(attrs)}><accessInfo>{times}</accessInfo>"
+        access = f"<accessInfo>{times}</accessInfo>" if times else "<accessInfo />"
+        return (f"<file{x.attrs(attrs)}>{access}"
                 + "".join(f'<metadata section="{k}">{v}</metadata>' for k, v in sections.items() if v or k == "File")
                 + (f"<RelatedNodes>{inner}</RelatedNodes>" if inner else "") + "</file>\n")
 
@@ -660,15 +752,14 @@ class Exporter:
     def attachments(self, rec: dict, ext: str) -> str:
         x, out = self.xml, ""
         for i, ref in enumerate(rec.get("files") or ()):
-            row = self.db.execute(
-                "SELECT file_id, local_path, line FROM file WHERE sha256=? ORDER BY run_id<>?, seq LIMIT 1",
-                (ref["sha256"], rec.get("run_id") or "")).fetchone()
+            row = self.db.execute(f"SELECT file_id, local_path, line FROM file {OWN_LINE.format('')}",
+                                  (ref["sha256"], rec.get("run_id") or "", ref.get("original_path"))).fetchone()
             if row is None:
                 self.attachments_without_file += 1
                 continue
             fid, local, line = row
             line = json.loads(line)
-            body = (x.field("Filename", "String", line["name"])
+            body = (x.field("Filename", "String", base_name(line["name"]))
                     + x.field("ContentType", "String", line.get("mime") or mimetypes.guess_type(line["name"])[0])
                     + x.field("attachment_extracted_path", "String", local.replace("/", "\\")))
             m = self.model("Attachment", new_id("attachment", rec["record_id"], i), ext, body, "Unknown")
@@ -899,6 +990,8 @@ class Exporter:
             i = x.attrs({"id": fid})
             write(f'<extraInfo type="node"{i}><sourceInfo><nodeInfo{i} tableName="" offset="" /></sourceInfo>'
                   "</extraInfo>\n")
+        for part in self.sources_xml():
+            write(part)
         write("</extraInfos>\n</project>\n")
         return n_models
 
@@ -1036,6 +1129,9 @@ def export(pkg_path: Path, out: Path, name: str | None = None, files: str | None
                 if mtype is None:
                     skipped[rec["type"]] = skipped.get(rec["type"], 0) + 1
                     continue
+                lost = ex.media_sources_lost(rec, mid) if rec["type"] == "media" else ex.add_sources(rec, mid, run)
+                if lost:
+                    extras = {**extras, "not_in_ufdr": sorted([*extras.get("not_in_ufdr", ()), *lost])}
                 trail.record({"record_id": rec["record_id"], "run_id": run, "device_id": dev})
                 counts[mtype] = counts.get(mtype, 0) + 1
                 map_fh.write(json.dumps({"model_id": mid, "model_type": mtype, **line, "mapping": how, **extras},

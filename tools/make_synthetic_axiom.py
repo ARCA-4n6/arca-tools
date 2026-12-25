@@ -55,6 +55,7 @@ CREATE TABLE hit_fragment_date (hit_fragment_id INTEGER NOT NULL, hit_id INTEGER
   unix_timestamp_ms INTEGER NOT NULL);
 CREATE TABLE hit_location (hit_location_id INTEGER NOT NULL, hit_id INTEGER NOT NULL, source_id INTEGER NOT NULL,
   location_value TEXT, sort_order INT NOT NULL, hit_type INT, deleted_source_file INT);
+CREATE TABLE hit_fragment_location (hit_fragment_id INTEGER NOT NULL, hit_location_id INTEGER NOT NULL);
 CREATE TABLE source (source_id INTEGER NOT NULL, root_source_id INTEGER NOT NULL, parent_source_id INTEGER,
   source_type TEXT NOT NULL, source_value TEXT NOT NULL, source_friendly_value TEXT NOT NULL);
 CREATE TABLE source_path (source_id INTEGER NOT NULL, source_path TEXT NOT NULL);

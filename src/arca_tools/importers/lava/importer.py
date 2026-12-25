@@ -35,7 +35,7 @@ import time
 from pathlib import Path
 
 from arca_tools import selection
-from arca_tools.importers.common import checked
+from arca_tools.importers.common import checked, stored_refs
 from arca_tools.importers.lava.mapping import PLUGIN, Artifact, Mapper, part_key, possible_types, tstamp
 from arca_tools.writer import PackageWriter, sha256_file
 
@@ -196,18 +196,13 @@ def import_lava(folder: Path, out: Path, schemas: Path, files: str = "all", vali
 
         def take_files(rec):
             """Store the media of a taken record and put their sha256 in place of the placeholders."""
-            out, seen = [], set()
-            for f in rec.get("files") or ():
+            def stored_sha(f):
                 sha = f["sha256"]
-                if sha.startswith(PENDING):
-                    sha = store(src.media_item(sha[len(PENDING):]))
-                if (sha, f["role"]) not in seen:
-                    seen.add((sha, f["role"]))
-                    out.append(dict(f, sha256=sha))
-            rec["files"] = out
+                return store(src.media_item(sha[len(PENDING):])) if sha.startswith(PENDING) else sha
+            rec["files"] = stored_refs(rec.get("files"), stored_sha)
 
         def describe(ref: str) -> dict | None:
-            """What the media item of a reference says about a file that is not stored."""
+            """What the media item of a reference says about the file."""
             row = src.media_item_of(ref)
             item = src.media_item(row[0]) if row else None
             if item is None:

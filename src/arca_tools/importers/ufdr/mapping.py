@@ -136,7 +136,7 @@ from __future__ import annotations
 import datetime
 import re
 
-from arca_tools.importers.common import evidence_source, missing_file, with_sources
+from arca_tools.importers.common import evidence_source, file_ref, missing_file, with_sources
 
 # 0.2.0: neutral locators model=<id> / file=<id> for both sources (record ids changed, spec 6.2)
 # 0.3.0: Email, VisitedPage, AppsUsageLog, ApplicationUsage, Notification, DeviceConnectivity, SearchedItem,
@@ -149,7 +149,7 @@ from arca_tools.importers.common import evidence_source, missing_file, with_sour
 # 0.5.0: attrs.app_name from Source (APP_SOURCE_MODELS), from Name of ApplicationUsage and from decodedApplication of
 #        tagged files; source_artifact without the prefix "UFED". Locators and record ids stay.
 # 0.6.0: sources[]. Locators and record ids stay.
-PLUGIN = {"name": "ufdr-importer", "version": "0.6.0"}
+PLUGIN = {"name": "ufdr-importer", "version": "0.7.0"}   # 0.7.0: original_path in files[]
 # UFED model types whose field Source names the app the data belongs to: checked per model type on a real UFDR
 # (reportVersion 8.5, database.db and report.xml), every value an app name. Not listed, because Source names a log or a
 # database for all or some of their models: AppsUsageLog, ApplicationUsage, DeviceConnectivity, DeviceEvent,
@@ -402,12 +402,12 @@ def reply_to(m: dict) -> str | None:
 
 class Mapper:
     """Turns models into records. `resolve_file(file_id, local_path)` returns a stored sha256 or None;
-    `describe_file(file_id)` returns what the tagged file says about a file without content (name, original_path)
+    `describe_file(file_id, local_path)` returns what the tagged file says about a file (name, original_path)
     or None."""
 
     def __init__(self, resolve_file, describe_file=None):
         self.resolve_file = resolve_file
-        self.describe_file = describe_file or (lambda file_id: None)
+        self.describe_file = describe_file or (lambda file_id, local_path=None: None)
         self.warnings: list[str] = []
         self.missing: dict[str, int] = {}   # reason -> count of missing_files entries
 
@@ -423,9 +423,10 @@ class Mapper:
             file_id, extracted = att["attrs"].get("file_id"), f(att, "attachment_extracted_path")
             sha = self.resolve_file(file_id, extracted)
             if sha is not None:
-                if sha not in seen:
-                    seen.add(sha)
-                    files.append({"sha256": sha, "role": role})
+                path = (self.describe_file(file_id, extracted) or {}).get("original_path")
+                if (sha, path) not in seen:
+                    seen.add((sha, path))
+                    files.append(file_ref(sha, role, path))
                 continue
             self.warnings.append(f"attachment {att['attrs'].get('id')} of {m['attrs'].get('id')}: file not in the UFDR")
             tagged = (self.describe_file(file_id) if file_id else None) or {}
@@ -693,7 +694,7 @@ class Mapper:
                 continue
             attrs.setdefault("x-ufed.meta." + re.sub(r"[^a-z0-9_.-]", "_", name.lower()), value)
         rec = {"type": "media", "locator": f"file={a.get('id')}", "times": times, "parties": [],
-               "text": None, "files": [{"sha256": sha, "role": "self"}],
+               "text": None, "files": [file_ref(sha, "self", a.get("path"))],
                "attrs": {k: v for k, v in attrs.items() if v is not None or k in ("media_kind", "mime")}, "raw": fd}
         return with_sources(rec, [evidence_source(a.get("path"))])
 

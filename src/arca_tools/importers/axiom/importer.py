@@ -20,10 +20,11 @@ root sources, goes to an extra device `unassigned` (logged). Every record and fi
 --device-id, --device-label and --evidence-ref apply to a case with exactly one evidence item.
 
 Files: the content of an attachment is stored byte-identical (joined segments) once a record that refers to it is
-taken, with one files.jsonl line: name from the hit's file name field (content types FileName, AttachmentName) for its
-main file (role self, else the first attachment), else the base name of the source path where the hit's location is a whole file ("n/a"), else
-hit-<hit id>-<field> with x-axiom.name_constructed = true; original_path = that source path or the hit's FilePath
-field; mime = the MIME type AXIOM stored for the attachment.
+taken, with one files.jsonl line; mime = the MIME type AXIOM stored for the attachment.
+original_path, here and in the files[] entry of the record = the file's own place (mapping.own_path), else null.
+name = the base name of the file AXIOM ties to the field, else, for the main file (role self, else the first
+attachment), the hit's file name field (content types FileName, AttachmentName), else the base name of original_path,
+else hit-<hit id>-<field>.<extension of the MIME type> with x-axiom.name_constructed = true.
 
 Selection (arca_tools.selection, type AND (app OR artifact)): every record is decided once, after
 importers.common.checked(); only the files of records taken are stored.
@@ -32,15 +33,16 @@ from __future__ import annotations
 
 import argparse
 import json
+import mimetypes
 import os
 import sys
 import time
 from pathlib import Path, PureWindowsPath
 
 from arca_tools import selection
-from arca_tools.importers.axiom.mapping import PLUGIN, Mapper, slug, value_of
+from arca_tools.importers.axiom.mapping import PLUGIN, Mapper, own_path, slug, value_of
 from arca_tools.importers.axiom.reader import AxiomCase, SegmentStream, list_value
-from arca_tools.importers.common import checked
+from arca_tools.importers.common import checked, stored_refs
 from arca_tools.writer import PackageWriter, sha256_file
 
 HOST = {"name": "axiom-importer (standalone host)", "version": "0.1.0"}
@@ -123,13 +125,7 @@ def import_axiom(case_path: Path, out: Path, schemas: Path, validate: bool = Fal
                     main = next((fr.id for fr, role in atts if role == "attachment"), None)
                 for fr, role in atts:
                     shas[f"{PENDING}{fr.id}"] = store(hit, fr, role, dev, fr.id == main)
-                seen, files = set(), []
-                for f in rec["files"]:
-                    sha = shas.get(f["sha256"], f["sha256"])
-                    if (sha, f["role"]) not in seen:
-                        seen.add((sha, f["role"]))
-                        files.append(dict(f, sha256=sha))
-                rec["files"] = files
+                rec["files"] = stored_refs(rec["files"], lambda f: shas.get(f["sha256"], f["sha256"]))
                 w.add_record(rec, {"x-axiom.artifact": art.name, "x-axiom.artifact_group": art.group})
                 counts[rec["type"]] = counts.get(rec["type"], 0) + 1
                 if time.time() - last > 10:
@@ -149,22 +145,18 @@ def import_axiom(case_path: Path, out: Path, schemas: Path, validate: bool = Fal
 
 def file_line(hit, fr, role, sha, size, dev, first_file) -> dict:
     """files.jsonl line of one stored attachment (see module docstring)."""
-    whole = next((loc for loc in hit.locations if loc["location_value"] == "n/a" and loc["source_path"]), None)
-    name = None
-    if first_file:
-        names = list_value(value_of(hit.by_type("FileName", "AttachmentName")))
-        name = names[0] if names else None
-        if name is None and whole is not None:
-            name = PureWindowsPath(whole["source_path"]).name or None
-    original = None
-    if first_file:
-        original = whole["source_path"] if whole is not None else (list_value(value_of(hit.by_type("FilePath")))
-                                                                     or [None])[0]
-    line = {"device_id": dev, "sha256": sha, "size": size, "name": name or f"hit-{hit.id}-{slug(fr.field.name)}",
-            "original_path": original, "mime": fr.value if isinstance(fr.value, str) and fr.value.strip() else None,
+    original = own_path(hit, fr, role)
+    name = PureWindowsPath(hit.own_file(fr) or "").name
+    if not name and first_file:
+        name = next(iter(list_value(value_of(hit.by_type("FileName", "AttachmentName")))), None) \
+            or PureWindowsPath(original or "").name
+    mime = fr.value if isinstance(fr.value, str) and fr.value.strip() else None
+    constructed = f"hit-{hit.id}-{slug(fr.field.name)}" + (mimetypes.guess_extension(mime or "") or "")
+    line = {"device_id": dev, "sha256": sha, "size": size, "name": name or constructed,
+            "original_path": original, "mime": mime,
             "locator": f"attachments;hit_fragment_id={fr.id}", "x-axiom.hit_id": hit.id,
             "x-axiom.field": fr.field.name}
-    if name is None:
+    if not name:
         line["x-axiom.name_constructed"] = True
     return line
 

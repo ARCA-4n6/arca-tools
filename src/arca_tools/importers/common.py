@@ -78,6 +78,25 @@ def with_sources(rec: dict, entries) -> dict:
     return rec
 
 
+def file_ref(sha: str, role: str, original_path=None) -> dict:
+    """files[] entry (spec 5.2). original_path: the path of the file itself as the tool states it (spec 6.5)."""
+    ref = {"sha256": sha, "role": role}
+    if isinstance(original_path, str) and original_path.strip():
+        ref["original_path"] = original_path
+    return ref
+
+
+def stored_refs(files, store) -> list[dict]:
+    """files[] with the stored sha256 in place of the placeholders (store: entry -> sha256); two placeholders can be
+    the same content, and one file is listed once per role and path."""
+    out = []
+    for f in files or ():
+        ref = dict(f, sha256=store(f))
+        if ref not in out:
+            out.append(ref)
+    return out
+
+
 def missing_file(role: str, reason: str, name=None, original_path=None, url=None, mime=None, size=None,
                  sha256=None) -> dict:
     """missing_files[] entry (spec 5.2). Only what the source states; empty values stay null, nothing is invented."""

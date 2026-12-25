@@ -21,7 +21,9 @@ visits and app usage in tables of their own layout; media, event, log_entry, fin
 times, text, parties and attrs as they are. Every row carries the ARCA record id, the tool, the source artifact and
 the locator, so a row in LAVA can be traced back to the package and from there to the original input. Every row also
 has a Media column with the files of its record and a Missing Files column listing files the source named but did not
-deliver (missing_files, spec 5.2). The conversation view names conversations by the column Conversation, a label
+deliver (missing_files, spec 5.2). Source File and Source Position say where in the evidence the record was read from
+(sources, spec 6.5): the paths, one per line, under the column name the LEAPPs use for it, and what else the source
+tool stated (table, row, offset, position), one line per entry. The conversation view names conversations by the column Conversation, a label
 derived per thread (Conversations); the column Thread keeps the thread label as delivered.
 
 Place and name of an artifact follow the LEAPPs (ALEAPP commit 4de5059, iLEAPP commit 78b8b6e, scripts/artifacts):
@@ -48,7 +50,8 @@ scripts/ilapfuncs.py, commit 760b7a2):
 - _lava_data.lava: lava_schema_version 2, parser_info, modules, artifacts by category (artifact_key, name,
   tablename, module, column_map, record_count, object_columns, data_views.conversation), meta.modules.
 - Media: media/<media_id><ext>, extraction_path "media/<media_id><ext>", media_ref_id =
-  sha1("<media_id>-<artifact key>-<name>"). The media id here is the SHA-1 of the content (the LEAPPs use
+  sha1("<media_id>-<artifact key>-<name>"). The media id here is the SHA-1 of the content, for the
+  same content at a further place the SHA-1 of "<media id>-<path>" (the LEAPPs use
   it for embedded media; for files they hash the source path). The LEAPPs hash the artifact name; here the artifact
   key is used, because the name (its spelling) is known only at the end of the stream. Tables are written under a
   temporary name and renamed at the end; a table name that two artifacts would share gets a number.
@@ -76,7 +79,8 @@ from pathlib import Path
 from arca_tools import selection
 
 # 0.2.0: selection by type, app and artifact; places and names of the LEAPPs; columns Source Artifact, App Name, App
-NAME, VERSION = "arca-to-lava", "0.2.0"
+# 0.3.0: columns Source File, Source Position
+NAME, VERSION = "arca-to-lava", "0.3.1"
 CHUNK = 1 << 20
 CATEGORIES = Path(__file__).with_name("lava_categories.toml")
 
@@ -113,7 +117,7 @@ CREATE VIEW _lava_media_info AS SELECT lmr.id as 'media_ref_id', lmr.media_item_
     lmi.is_embedded FROM _lava_media_references as lmr LEFT JOIN _lava_media_items as lmi ON lmr.media_item_id = lmi.id;
 """
 
-PROVENANCE_COLS = ["Missing Files", "Device", "Source Tool", "Source Artifact", "Source Locator", "ARCA Record ID"]
+PROVENANCE_COLS = ["Missing Files", "Source File", "Source Position", "Device", "Source Tool", "Source Artifact", "Source Locator", "ARCA Record ID"]
 
 
 def missing_text(missing: list) -> str | None:
@@ -123,6 +127,23 @@ def missing_text(missing: list) -> str | None:
         known = [f"{k}: {m[k]}" for k in ("name", "original_path", "url", "mime", "size", "sha256") if m.get(k) is not None]
         lines.append(f"{m.get('role')} ({m.get('reason')})" + (" - " + "; ".join(known) if known else ""))
     return "\n".join(lines) or None
+
+
+def source_files(sources: list) -> str | None:
+    """The distinct paths of sources (spec 6.5), one per line."""
+    return "\n".join(dict.fromkeys(s["path"] for s in sources if s.get("path"))) or None
+
+
+def source_positions(sources: list) -> str | None:
+    """What the source tool stated beyond the path, one line per entry: "<path>: table t; row _id: 7; offset 4096"."""
+    lines = []
+    for s in sources:
+        known = [f"table {', '.join(s['tables'])}"] if s.get("tables") else []
+        known += [f"{k} {s[k]}" for k in ("row", "offset", "position") if s.get(k) is not None]
+        if known:
+            lines.append((f"{s['path']}: " if s.get("path") else "") + "; ".join(known))
+    return "\n".join(lines) or None
+
 
 MESSAGE_COLS = [("Timestamp", "datetime"), "Time Role", "Direction", "Sender", "Sender Name", "Recipients", "Cc", "Bcc",
                 "Subject", "Message", "Thread ID", "Thread", "Conversation", "Status", ("Read", "datetime"), "Deleted",
@@ -376,7 +397,7 @@ class LavaWriter:
                      "param_profile": None, "profile_used": False, "case_data": {},
                      "processing_status": "In Progress", "lava_db_name": "_lava_artifacts.db", "modules": [],
                      "artifacts": OrderedDict(), "meta": {"modules": []}}
-        self.media_items: set[str] = set()
+        self.media_items: dict[str, str | None] = {}   # media id -> source path
 
     def create_table(self, table: str, columns: list) -> list[str]:
         """Table with the sanitized column names; returns them."""
@@ -508,9 +529,10 @@ class FileNames:
         self.db.execute("CREATE INDEX n_sha ON n(sha256)")
         self.db.execute("CREATE TABLE ref (sha256 TEXT PRIMARY KEY)")   # files that exported records refer to
 
-    def first(self, sha: str):
-        return self.db.execute("SELECT name, path, mime, created, modified FROM n WHERE sha256=? ORDER BY seq LIMIT 1",
-                               (sha,)).fetchone()
+    def line(self, sha: str, path: str | None):
+        """The line of this content at this path, else its first line."""
+        return self.db.execute("SELECT name, path, mime, created, modified FROM n WHERE sha256=? "
+                               "ORDER BY path IS NOT ?, seq LIMIT 1", (sha, path)).fetchone()
 
     def referenced(self, shas) -> None:
         """Remember files that an exported record refers to."""
@@ -539,8 +561,8 @@ def flat(rec: dict, pkg: "ArcaPackage") -> dict:
             "parties": [(p.get("role"), p.get("value"), p.get("display_name"), p.get("is_self"), p.get("kind"),
                          p.get("value_norm")) for p in rec.get("parties") or ()],
             "times": [(t.get("role"), t.get("utc")) for t in rec.get("times") or ()],
-            "files": [(f.get("sha256"), f.get("role")) for f in rec.get("files") or ()],
-            "missing_files": rec.get("missing_files") or []}
+            "files": [(f.get("sha256"), f.get("original_path")) for f in rec.get("files") or ()],
+            "missing_files": rec.get("missing_files") or [], "sources": rec.get("sources") or []}
 
 
 def app_shown(a: dict) -> str | None:
@@ -572,13 +594,13 @@ def export(pkg_path: Path, out: Path, sel: selection.Selection | None = None, me
 
     def media_cell(r: dict, k: str):
         """LAVA media cell for all files of a record: one reference id, or a JSON list of ids."""
-        refs = [x for x in (media_ref(sha, k, f"arca_{r['type']}") for sha, _role in r["files"]) if x]
+        refs = [x for x in (media_ref(sha, path, k, f"arca_{r['type']}") for sha, path in r["files"]) if x]
         return (refs[0] if len(refs) == 1 else json.dumps(refs)) if refs else None
 
-    def media_ref(sha: str, k: str, module: str) -> str | None:
+    def media_ref(sha: str, path: str | None, k: str, module: str) -> str | None:
         if not media:
             return None
-        name, src_path, mime, created, modified = names.first(sha) or (sha, None, None, None, None)
+        name, src_path, mime, created, modified = names.line(sha, path) or (sha, None, None, None, None)
         fh = pkg.open_file(sha)
         if fh is None:
             return None
@@ -591,6 +613,8 @@ def export(pkg_path: Path, out: Path, sel: selection.Selection | None = None, me
                 dst.write(block)
                 stats["media_bytes"] += len(block)
         media_id = h.hexdigest()
+        if lw.media_items.get(media_id, src_path) != src_path:   # the same content at another place: an item of its own
+            media_id = hashlib.sha1(f"{media_id}-{src_path}".encode()).hexdigest()
         data_path = out / "media" / f"{media_id}{ext}"
         if media_id in lw.media_items:
             tmp.unlink()
@@ -599,7 +623,7 @@ def export(pkg_path: Path, out: Path, sel: selection.Selection | None = None, me
             lw.db.execute("INSERT OR IGNORE INTO _lava_media_items VALUES (?,?,?,?,?,?,?,?)",
                           (media_id, src_path, f"media/{media_id}{ext}", mime or mimetypes.guess_type(name)[0],
                            "not parsed yet", unix(created) or 0, unix(modified) or 0, 0))
-            lw.media_items.add(media_id)
+            lw.media_items[media_id] = src_path
             stats["media_files"] += 1
         trail.file(sha)
         ref = hashlib.sha1(f"{media_id}-{k}-{name}".encode()).hexdigest()
@@ -608,7 +632,7 @@ def export(pkg_path: Path, out: Path, sel: selection.Selection | None = None, me
         return ref
 
     def prov(r):
-        return [missing_text(r["missing_files"]), r["device"], r["tool"], r["attrs"].get("source_artifact"),
+        return [missing_text(r["missing_files"]), source_files(r["sources"]), source_positions(r["sources"]), r["device"], r["tool"], r["attrs"].get("source_artifact"),
                 r["locator"], r["record_id"]]
 
     buffers: dict[str, list] = {}
@@ -705,7 +729,7 @@ def export(pkg_path: Path, out: Path, sel: selection.Selection | None = None, me
             continue
         fr = flat(rec, pkg)
         trail.record(fr)
-        names.referenced(sha for sha, _role in fr["files"])
+        names.referenced(sha for sha, _path in fr["files"])
         h(fr, placement.key(fr["type"], fr["attrs"], fr["lava"]))
     for k, rows in buffers.items():
         t, cols, _ = tables[k]

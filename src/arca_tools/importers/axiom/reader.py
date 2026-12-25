@@ -15,6 +15,8 @@ column names also in github.com/oneezeeroo/AXIOM-Headless-Forensics-Scripts, REA
 - Where a hit was found: hit_location (location_value such as "Table: calls(_id: 7)", "File Offset N", "n/a"; hit_type;
   deleted_source_file) -> source (root_source_id) -> source_path. The device: a root source is listed in
   source_evidence (one row per evidence item).
+- hit_fragment_location (hit_fragment_id, hit_location_id) ties single fields of some artifacts to one of the hit's
+  locations: for a WhatsApp message the Attachment field to the picture's own file ("n/a"); _thumbnail has none.
 - A full case and its portable case have the same tables and the same hit ids; the portable case keeps its files in a
   subfolder "Case Files". Both can be given as the folder or as the path of Case.mfdb.
 
@@ -29,7 +31,7 @@ import json
 import shutil
 import sqlite3
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field as dc_field
 from pathlib import Path
 
 DB_NAME = "Case.mfdb"
@@ -60,6 +62,7 @@ class Fragment:
     field: FieldDef
     value: object                    # str / int / float; for DateTime the unix_timestamp_ms
     formatted: str | None = None     # DateTime: formatted_value as stored
+    location_ids: list = dc_field(default_factory=list)   # hit_location_id of the locations tied to this field
 
 
 @dataclass
@@ -77,6 +80,13 @@ class Hit:
 
     def by_name(self, *names) -> list[Fragment]:
         return [f for f in self.fragments if f.field.name in names]
+
+    def own_file(self, fr: Fragment) -> str | None:
+        """Path of the file an Attachment field came from: the one whole file ("n/a") AXIOM ties to this field, else
+        None. A location inside a file (a table row) is no path of the attachment itself."""
+        paths = {loc["source_path"] for loc in self.locations if loc["hit_location_id"] in fr.location_ids
+                 and loc["location_value"] == "n/a" and loc["source_path"]}
+        return paths.pop() if len(paths) == 1 else None
 
 
 def list_value(value) -> list:
@@ -209,6 +219,9 @@ class AxiomCase:
             "m": "SELECT hit_id, md5, sha1, media_category_id, project_vic_hash_metadata_id FROM hit_media_category",
             "h": "SELECT hit_id, hash FROM hit_hash",
         }
+        if self._has("hit_fragment_location"):
+            q["fl"] = ("SELECT hl.hit_id, fl.hit_fragment_id, fl.hit_location_id FROM hit_fragment_location fl "
+                       "JOIN hit_location hl ON hl.hit_location_id = fl.hit_location_id")
         cursors = {k: _Peek(db.execute(sql + " ORDER BY hit_id")) for k, sql in q.items()}
         for hit_id, scan_id, av_id, _ in db.execute("SELECT hit_id, scan_id, artifact_version_id, "
                                                     "artifact_version_record_id FROM scan_artifact_hit "
@@ -217,11 +230,13 @@ class AxiomCase:
             if artifact_versions is not None and av_id not in artifact_versions:
                 yield None, self.artifacts.get(av_id)
                 continue
-            frags = []
+            frags, tied = [], {}
+            for _, frag_id, loc_id in rows.get("fl", ()):
+                tied.setdefault(frag_id, []).append(loc_id)
             for k in "sifd":
                 for _, frag_id, fdef, value, formatted in rows[k]:
                     field = self.fields.get(fdef) or FieldDef(fdef, fdef, "unknown", frozenset(), 1 << 30)
-                    frags.append(Fragment(frag_id, field, value, formatted))
+                    frags.append(Fragment(frag_id, field, value, formatted, sorted(tied.get(frag_id, ()))))
             frags.sort(key=lambda fr: (fr.field.sort, fr.id))
             locs = [{"hit_location_id": r[1], "source_id": r[2], "location_value": r[3], "sort_order": r[4],
                      "hit_type": r[5], "deleted_source_file": r[6], "root_source_id": r[7], "source_path": r[8]}

@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import re
+import sys
 import zipfile
 from pathlib import Path
 from xml.etree import ElementTree
@@ -345,3 +346,73 @@ def test_times_without_utc_are_named_in_the_map(arca_spec, tmp_path):
     assert stats["times_without_utc"] == 3
     root = report(Path(stats["ufdr"]))
     assert len([f for f in root.iter(f"{NS}field") if f.get("name") == "TimeStamp"]) == 1   # only the time with UTC
+
+
+def file_elements(xml: str) -> list[str]:
+    return re.findall(r"<file .*?(?:</file>|(?=<file ))", xml, re.S)
+
+
+def test_files_without_times_as_ufed_writes_them(arca_spec, tmp_path):
+    """A <file> is written as in a real UFDR: <accessInfo /> without times (after <accessInfo></accessInfo> Cellebrite
+    Reader dropped the following files), attributes fs, fsid, path, name, size, id first, items Local Path, SHA256,
+    MD5, Tags with systemtype and CDATA. No time is invented; every picture keeps its own path and content."""
+    pics = [(f"IMG-{i}.jpg", f"synthetic picture {i}".encode()) for i in range(4)]
+    shas = [hashlib.sha256(d).hexdigest() for _, d in pics]
+    recs = [{"type": "message", "locator": f"m{i}", "attrs": {"app_name": "SynthChat"}, "text": "see picture",
+             "times": [ts("sent", "2026-03-01T08:00:00Z")], "files": [{"sha256": sha, "role": "attachment"}]}
+            for i, sha in enumerate(shas)]
+    write_package(tmp_path / "a.arca", arca_spec / "schemas" / "0.1", recs, pics)
+    with zipfile.ZipFile(export(tmp_path / "a.arca", tmp_path / "out")["ufdr"]) as z:
+        xml, members = z.read("report.xml").decode("utf-8"), set(z.namelist())
+    assert "<accessInfo></accessInfo>" not in xml and "<timestamp" not in xml
+    elements = file_elements(xml[xml.index("<taggedFiles>"):xml.index("</taggedFiles>")])
+    assert len(elements) == len(pics)
+    for el in elements:
+        assert "<accessInfo />" in el
+        assert re.match(r'<file fs="[^"]*" fsid="[^"]*" path="[^"]*" name="[^"]*" size="\d+" id="[^"]*"', el)
+        items = re.findall(r'<item name="([^"]*)" systemtype="System\.String"><!\[CDATA\[([^\]]*)\]\]></item>', el)
+        assert [n for n, _ in items] == ["Local Path", "SHA256", "MD5", "Tags"]
+        assert dict(items)["Local Path"].replace("\\", "/") in members
+    root = ElementTree.fromstring(xml)
+    files = {f.get("id"): f for f in root.iter(f"{NS}file")}
+    assert {f.get("path") for f in files.values()} == {f"/data/{sha[:4]}/{n}" for (n, _), sha in zip(pics, shas)}
+    assert {f.get("name") for f in files.values()} == {n for n, _ in pics}
+    linked = [m.get("file_id") for m in root.iter(f"{NS}model") if m.get("type") == "Attachment"]
+    assert sorted(linked) == sorted(files)
+
+
+def test_absent_files_as_ufed_writes_them(arca_spec, tmp_path):
+    """The entry of a file whose content the package does not have gets <accessInfo /> and no invented time."""
+    src = tmp_path / "in.ufdr"
+    make_ufdr(src, *OPTIONS)
+    import_ufdr(src, tmp_path / "a.arca", arca_spec / "schemas" / "0.1", progress=lambda m: None)
+    with zipfile.ZipFile(export(tmp_path / "a.arca", tmp_path / "out")["ufdr"]) as z:
+        xml = z.read("report.xml").decode("utf-8")
+    assert "<accessInfo></accessInfo>" not in xml
+    absent = [el for el in file_elements(xml) if 'name="Local Path"' not in el and 'fs="ARCA"' in el]
+    assert absent and all("<accessInfo />" in el and "<timestamp" not in el for el in absent)
+
+
+def test_paths_with_backslashes_become_folders(arca_spec, tmp_path):
+    """AXIOM writes "image\\folder\\file". The UFDR needs "/", else all folders are one long file name."""
+    sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+    from make_synthetic_axiom import build
+
+    from arca_tools.exporters.ufdr import base_name, device_path
+    from arca_tools.importers.axiom.importer import import_axiom
+    build(tmp_path / "case")
+    import_axiom(tmp_path / "case", tmp_path / "a.arca", arca_spec / "schemas" / "0.1", progress=lambda m: None)
+    with zipfile.ZipFile(export(tmp_path / "a.arca", tmp_path / "out")["ufdr"]) as z:
+        root, members = ElementTree.fromstring(z.read("report.xml")), set(z.namelist())
+    files = {f.get("id"): f for f in root.iter(f"{NS}file")}
+    assert "phone-a.zip/DCIM/IMG_0001.jpg" in {f.get("path") for f in files.values()}
+    assert not any("\\" in e.get("path", "") for e in root.iter())
+    local = {i: next(x.text for x in f.iter(f"{NS}item") if x.get("name") == "Local Path").replace("\\", "/")
+             for i, f in files.items()}
+    assert set(local.values()) <= members and all(Path(p).suffix for p in local.values())
+    linked = [m for m in root.iter(f"{NS}model") if m.get("type") == "Attachment" and m.get("file_id")]
+    assert linked and all(fields(m)["attachment_extracted_path"].replace("\\", "/") == local[m.get("file_id")]
+                          for m in linked)
+    # a backslash in a name below "/" is part of the name
+    assert device_path("/data/a\\b.txt") == "/data/a\\b.txt" and device_path("C:\\x\\y.jpg") == "C:/x/y.jpg"
+    assert base_name("phone\\data\\p.jpg") == "p.jpg"

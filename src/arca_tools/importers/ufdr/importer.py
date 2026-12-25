@@ -44,7 +44,7 @@ from pathlib import Path
 
 from arca_tools import selection
 from arca_tools.writer import PackageWriter, sha256_file
-from arca_tools.importers.common import checked
+from arca_tools.importers.common import checked, stored_refs
 from arca_tools.importers.ufdr.dbreader import DbSource, DbUnreadable
 from arca_tools.importers.ufdr.mapping import PLUGIN, Mapper, from_db, media_kind, one, tstamp
 from arca_tools.importers.ufdr.reader import UfdrSource
@@ -274,20 +274,13 @@ def _import(src, read_from, source_notes, t0, ufdr, out, schemas, files, validat
 
         def take_files(rec):
             """Store the files of a taken record and put their sha256 in place of the placeholders."""
-            out, seen = [], set()
-            for f in rec.get("files") or ():
-                sha = f["sha256"]
-                if sha.startswith(PENDING):
-                    sha = materialize(sha)
-                if (sha, f["role"]) not in seen:   # two placeholders can be the same content
-                    seen.add((sha, f["role"]))
-                    out.append(dict(f, sha256=sha))
-            rec["files"] = out
+            rec["files"] = stored_refs(rec.get("files"), lambda f: materialize(f["sha256"])
+                                       if f["sha256"].startswith(PENDING) else f["sha256"])
 
-        def describe(file_id):
-            """Name and device path of a tagged file without content, for missing_files."""
-            row = table.get(file_id)
-            if not row or row[3]:
+        def describe(file_id, local_path=None):
+            """Name and device path of a tagged file."""
+            row = table.get(file_id, local_path)
+            if not row:
                 return None
             line = json.loads(row[2])
             return {"name": line.get("name"), "original_path": line.get("original_path")}

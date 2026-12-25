@@ -23,6 +23,8 @@ Common to all records
 - sources (spec 6.5): one entry per hit_location, path = source_path. location_value "Table: t(k: N)", with or without
   "File Offset: N" -> tables, row "k: N", offset; "File Offset N" -> offset; "n/a" -> path only; every other form
   (column and JSON path, XPath, Picture Offset, ...) -> position, as stored.
+  A whole file tied to an Attachment field is the place of that file, not a source of the record; it is left out
+  here (unless the hit has no other location) and becomes original_path of the file (own_path).
 - Files: an Attachment field holds the MIME type; its content comes from the .attachments file. Content -> files[]
   (stored byte-identical); a field without content, with incomplete segments, or with AXIOM's placeholder EXTERNAL
   (content not copied into a full case) -> missing_files[] with reason not_in_source (unreadable for incomplete
@@ -86,9 +88,9 @@ import datetime
 import re
 
 from arca_tools.importers.axiom.reader import Fragment, Hit, list_value
-from arca_tools.importers.common import as_other, evidence_source, missing_file, with_sources
+from arca_tools.importers.common import as_other, evidence_source, file_ref, missing_file, with_sources
 
-PLUGIN = {"name": "axiom-importer", "version": "0.2.0"}   # 0.2.0: sources[]
+PLUGIN = {"name": "axiom-importer", "version": "0.2.2"}   # 0.2.0: sources[]
 # location_value forms seen in a real case; the closing parenthesis can be missing
 TABLE_ROW_RE = re.compile(r"Table:\s*([^()]+?)\s*\(\s*([^():\s]+)\s*:\s*(-?\d+)\s*\)?\s*(?:File Offset:?\s*(\d+))?")
 FILE_OFFSET_RE = re.compile(r"File Offset:?\s*(\d+)")
@@ -275,6 +277,20 @@ def source_of(loc: dict) -> dict | None:
     return evidence_source(path, position=value)
 
 
+def own_path(hit: Hit, fr: Fragment, role: str) -> str | None:
+    """original_path of an attachment: its own place in the evidence, never a source of the record it hangs on. It is the
+    whole file AXIOM ties to this field; else, only for the main file of a media hit (role self), which is the file
+    itself, the hit's location if it has exactly one place and that is a whole file ("n/a"), else its FilePath field;
+    else None. A thumbnail does not get the path of the full picture."""
+    path = hit.own_file(fr)
+    if path is None and role == "self":
+        places = {(loc["source_path"], loc["location_value"]) for loc in hit.locations}
+        if len(places) == 1 and next(iter(places))[1] == "n/a":
+            path = next(iter(places))[0]
+        path = path or next(iter(list_value(value_of(hit.by_type("FilePath")))), None)
+    return path
+
+
 class Mapper:
     """Turns hits into records. probe(fragment_id) -> 'ok', 'external', 'incomplete' or 'absent' (content of an
     attachment, without reading it). Stored files are referenced as 'pending:<fragment id>' until the importer has
@@ -298,12 +314,12 @@ class Mapper:
                 continue
             state = self.probe(fr.id)
             if state == "ok":
-                files.append({"sha256": f"pending:{fr.id}", "role": role})
+                files.append(file_ref(f"pending:{fr.id}", role, own_path(hit, fr, role)))
                 atts.append((fr, role))
                 continue
             reason = "unreadable" if state == "incomplete" else "not_in_source"
             self.missing[reason] = self.missing.get(reason, 0) + 1
-            missing.append(missing_file(role, reason, mime=text(fr.value)))
+            missing.append(missing_file(role, reason, original_path=own_path(hit, fr, role), mime=text(fr.value)))
         return files, missing, atts
 
     @staticmethod
@@ -371,7 +387,14 @@ class Mapper:
                "files": files or [], "attrs": attrs, "raw": raw(hit)}
         if missing:
             rec["missing_files"] = missing
-        return with_sources(rec, (source_of(loc) for loc in hit.locations))
+        locations = hit.locations
+        if rtype != "media":   # a media hit is the file itself
+            own = {i for fr in hit.fragments if fr.field.data_type == "Attachment" and hit.own_file(fr)
+                   for i in fr.location_ids}
+            own -= {i for fr in hit.fragments if fr.field.data_type != "Attachment" for i in fr.location_ids}
+            locations = [loc for loc in locations if loc["hit_location_id"] not in own
+                         or loc["location_value"] != "n/a"] or locations
+        return with_sources(rec, (source_of(loc) for loc in locations))
 
     def other(self, hit: Hit, derived: bool = False) -> tuple[dict, list]:
         files, missing, atts = self.files(hit, lambda fr: self.file_role(fr, x_role(fr.field.name)))
@@ -612,6 +635,8 @@ def raw(hit: Hit) -> dict:
             item.update(unix_timestamp_ms=fr.value, formatted_value=fr.formatted)
         else:
             item["value"] = fr.value
+        if fr.location_ids:
+            item["hit_location_ids"] = fr.location_ids
         frags.append(item)
     return {"hit_id": hit.id, "scan_id": hit.scan_id, "artifact": hit.artifact.name,
             "artifact_group": hit.artifact.group, "artifact_version_id": hit.artifact.id,
