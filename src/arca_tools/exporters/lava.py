@@ -790,8 +790,9 @@ def _sha256_file(path: Path) -> str:
 
 
 def write_receipt(pkg: "ArcaPackage", out: Path, trail: ExportTrail, operator=None, target_description=None,
-                  criteria=None) -> dict:
-    """Export receipt (arca-spec section 7, export-receipt.schema.json) next to the output."""
+                  criteria=None, exporter=None, target=None) -> dict:
+    """Export receipt (arca-spec section 7, export-receipt.schema.json) next to the output. Other exporters pass
+    their own name/version and target format."""
     from ..canon import canon
     from ..writer import uuid7, utc_now
     trail.flush()
@@ -819,8 +820,8 @@ def write_receipt(pkg: "ArcaPackage", out: Path, trail: ExportTrail, operator=No
     receipt = {"format": "arca-export-receipt", "format_version": "0.1", "receipt_id": uuid7(),
                "package_id": pkg.manifest["package_id"], "package_title": pkg.manifest.get("title"),
                "package_entry_hash": pkg.manifest["runs"][-1]["entry_hash"], "exported_utc": utc_now(),
-               "operator": operator, "exporter": {"name": NAME, "version": VERSION},
-               "target": {"format": "lava", "format_version": "2", "description": target_description},
+               "operator": operator, "exporter": exporter or {"name": NAME, "version": VERSION},
+               "target": {**(target or {"format": "lava", "format_version": "2"}), "description": target_description},
                "selection": {"records": sum(s["records"] for s in sources),
                              "files": db.execute("SELECT count(DISTINCT sha256) FROM exp_file").fetchone()[0],
                              "criteria": criteria, "record_list": {"name": RECORD_LIST_NAME, "sha256": h.hexdigest()}},

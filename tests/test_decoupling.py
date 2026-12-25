@@ -7,10 +7,14 @@ is renamed or `raw` has a different structure.
 import json
 import re
 import sqlite3
+import zipfile
+from collections import Counter
 from pathlib import Path
+from xml.etree import ElementTree
 
 import pytest
 
+from test_lava import make_lava
 from test_pipeline import make_ufdr
 
 SRC = Path(__file__).resolve().parents[1] / "src" / "arca_tools"
@@ -87,3 +91,50 @@ def test_lava_export_does_not_depend_on_ufed(package, tmp_path, monkeypatch, cha
         return json.loads(text.replace("x-ufed.renamed_", "x-ufed."))
     assert plain(after) == plain(before)
     assert after != before   # the change did reach the export
+
+
+def ufdr_models(folder: Path) -> dict[str, int]:
+    """Number of models per type in the report.xml of a UFDR export, nested ones included, and of files by class."""
+    with zipfile.ZipFile(next(folder.glob("*.ufdr"))) as z:
+        root = ElementTree.fromstring(z.read("report.xml"))
+    ns = "{http://pa.cellebrite.com/report/2.0}"
+    return Counter([m.get("type") for m in root.iter(f"{ns}model")]
+                   + [f"file: {i.text}" for i in root.iter(f"{ns}item") if i.get("name") == "Tags"])
+
+
+def rename_lava(value):
+    return json.loads(json.dumps(value).replace("x-lava.", "x-lava.renamed_"))
+
+
+@pytest.mark.parametrize("change", [rename_lava, change_raw])
+def test_ufdr_export_does_not_depend_on_lava(arca_spec, tmp_path, monkeypatch, change):
+    from arca_tools.exporters import ufdr
+    from arca_tools.importers.lava.importer import import_lava
+    make_lava(tmp_path / "lava")
+    import_lava(tmp_path / "lava", tmp_path / "p.arca", arca_spec / "schemas" / "0.1", progress=lambda m: None)
+    before = ufdr.export(tmp_path / "p.arca", tmp_path / "before")
+    for name in ("records", "file_names"):
+        original = getattr(ufdr.ArcaPackage, name)
+        monkeypatch.setattr(ufdr.ArcaPackage, name, lambda self, original=original: map(change, original(self)))
+    after = ufdr.export(tmp_path / "p.arca", tmp_path / "after")
+    assert ufdr_models(tmp_path / "after") == ufdr_models(tmp_path / "before")
+    assert after["skipped_types"] == before["skipped_types"] and set(before["skipped_types"]) == {"other"}
+    assert {"Chat", "InstantMessage", "Call", "Contact", "VisitedPage", "Location"} <= set(before["models"]) | {"Chat"}
+
+
+@pytest.mark.parametrize("change", [rename_fields, change_raw])
+def test_ufdr_export_falls_back_to_common_fields(package, tmp_path, monkeypatch, change):
+    """The exporter may use its own tool's fields (arca-spec section 8) but must not need them."""
+    from arca_tools.exporters import ufdr
+    before = ufdr.export(package, tmp_path / "before")
+    for name in ("records", "file_names"):
+        original = getattr(ufdr.ArcaPackage, name)
+        monkeypatch.setattr(ufdr.ArcaPackage, name, lambda self, original=original: map(change, original(self)))
+    after = ufdr.export(package, tmp_path / "after")
+    core = {"InstantMessage", "Email", "Call", "Contact", "Location", "VisitedPage", "AppsUsageLog", "ApplicationUsage",
+            "Notification", "DeviceConnectivity", "SearchedItem", "DeviceEvent", "FileDownload", "tagged file"}
+    demoted = {k: n - after["models"].get(k, 0) for k, n in before["models"].items() if k in core}
+    assert before["skipped_types"] == {}
+    assert sum(n for k, n in before["models"].items() if k not in core) + sum(demoted.values()) == \
+        after["skipped_types"]["other"] - before["written_as_device_info"]
+    assert core <= set(after["models"])

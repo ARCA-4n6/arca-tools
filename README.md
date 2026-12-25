@@ -19,6 +19,7 @@ uses them. All test data is synthetic.
 | `arca_tools/importers/lava/importer.py` | CLI: LAVA folder (output of iLEAPP, ALEAPP and the other LEAPPs) → ARCA package. |
 | `arca_tools/importers/common.py` | Minimum rules shared by the importers (see Mapping). |
 | `arca_tools/exporters/lava.py` | CLI: ARCA package → LAVA folder (`_lava_artifacts.db`, `_lava_data.lava`, `media/`). |
+| `arca_tools/exporters/ufdr.py` | CLI: ARCA package → UFDR container for programs that read Cellebrite UFDR reports. Marked as converted. |
 | `tools/make_synthetic_ufdr.py` | Writes synthetic UFDR files for tests and load measurements, with the same content in `report.xml` and `database.db`. |
 | `tools/pgdump_writer.py` | Minimal pg_dump custom-format writer for the synthetic UFDRs (tests need no PostgreSQL). |
 | `tools/make_synthetic_lava.py` | Writes a synthetic LAVA folder with the forms seen in real ALEAPP output. |
@@ -41,6 +42,7 @@ arca-import-lava <LAVA folder> case.arca --schemas <arca-spec>/schemas/0.1 [--va
 arca-validate --full --schemas <arca-spec>/schemas case.arca
 arca-list case.arca [selection]
 arca-export-lava case.arca case_lava [--operator NAME] [--target-description TEXT] [--no-media] [selection]
+arca-export-ufdr case.arca case_ufdr [--name NAME] [--files all|referenced|none] [--operator NAME] [selection]
     selection: [--types TYPE,TYPE] [--app NAME]... [--artifact NAME]... [--app-aliases FILE]
 ARCA_SPEC=<arca-spec> python -m pytest
 ```
@@ -357,6 +359,34 @@ Checked: the export can be read by the LAVA → ARCA example of arca-spec, which
 and the attachments stay byte-identical. On real ALEAPP output (2026.5.2-dev), LAVA → ARCA → LAVA keeps every row
 (found again by its locator), message text, message time and attachment hashes. Not checked: how the LAVA
 application itself shows the output.
+
+## UFDR export
+
+`arca-export-ufdr` writes a folder with `<name>.ufdr`, an id map (`arca-export-ufdr-map.jsonl`) and the export
+receipt. The file is a **conversion, not a Cellebrite extraction**. Project name, extraction names and the metadata
+section "Additional Fields" say so, together with the package id and the hashes of the original inputs. A partial
+export or import is stated there too.
+
+- Records of any tool are mapped from their common fields: `message` → `Chat`/`InstantMessage` or `Email`, `call` →
+  `Call`, `contact` → `Contact`, `location` → `Location`, `web_visit` → `VisitedPage`, `app_usage` → `AppsUsageLog` or
+  `ApplicationUsage`, `log_entry` → `LogEntry`, `event` → `Notification`, `DeviceConnectivity`, `SearchedItem`,
+  `FileDownload` or `DeviceEvent` by category. `media` becomes metadata of the tagged file, as UFED shows it. The rules
+  are in the docstring of `src/arca_tools/exporters/ufdr.py`.
+- Records that came from a UFDR are written back from the UFED model in `raw` (same-tool exception, arca-spec section 8),
+  whether they were read from `report.xml` or `database.db`. Ids, file ids and paths stay. The structure of `raw` is
+  checked for every record; if it is not the expected one, the record is mapped like any other.
+- Everything else has no UFED counterpart. It is left out and counted (`skipped_types`).
+- The UFED models have no field for tool, locator and record id. The id map holds them for every model, with the names
+  of all attributes that could not be written.
+- With a selection (`--types`, `--app`, `--artifact`) only files of selected records are written.
+
+UFDR has no public specification. The structure follows UFADE (github.com/prosch88/UFADE, commit b7c286c), which writes
+UFDR files for Cellebrite Reader, and the readers UFEDLib and IPED. `reportVersion` is 5.0.0.0 and there is no
+`DbData` folder; programs that need the PostgreSQL dump of newer UFDRs cannot read the file.
+
+Checked with synthetic data (2026-12-24): UFDR → ARCA → UFDR → ARCA gives the same records and files from both sources;
+UFEDLib and SAUCE read the output. **Not checked: Cellebrite Reader, Physical Analyzer and Pathfinder.** Measured:
+275,200 records and 40,000 files in 72 s, 125 MB memory. Quoted messages (`x-ufed.embedded_only`) stay inside the message that quotes them.
 
 ## Performance notes (synthetic, 4 vCPU container, 15 GB RAM, SSD, 2026-12-21)
 

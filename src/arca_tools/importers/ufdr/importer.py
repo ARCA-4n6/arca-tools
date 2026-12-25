@@ -106,6 +106,7 @@ def file_line(fd: dict) -> dict:
             "locator": f"file={a.get('id')}"}   # neutral: <file id> of report.xml = Nodes.Id of database.db
     for k, v in (("x-ufed.fs", a.get("fs")), ("x-ufed.file_id", a.get("id")), ("x-ufed.local_path", local),
                  ("x-ufed.deleted", a.get("deleted")), ("x-ufed.embedded", a.get("embedded")),
+                 ("x-ufed.extraction_id", a.get("extractionId")),
                  ("x-ufed.related_file_ids", [r["attrs"].get("id") for r in fd.get("related_files", ())] or None)):
         if v is not None:
             line[k] = v
