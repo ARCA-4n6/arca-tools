@@ -86,7 +86,7 @@ from arca_tools import selection as sel_module
 from arca_tools.exporters.lava import (CHUNK, RECEIPT_NAME, RECORD_LIST_NAME, ArcaPackage, ExportTrail,
                                        write_receipt)
 
-NAME, VERSION = "arca-to-ufdr", "0.1.1"
+NAME, VERSION = "arca-to-ufdr", "0.1.2"
 NS = "http://pa.cellebrite.com/report/2.0"
 REPORT_VERSION = "5.0.0.0"
 EXTRACTION_TYPE = "AdvancedLogical"
@@ -110,7 +110,7 @@ MODELS = {"call": "Call", "contact": "Contact", "location": "Location", "web_vis
           "log_entry": "LogEntry"}
 MEDIA_TAGS = {"image": "Image", "video": "Video", "audio": "Audio", "document": "Document"}
 # Enumerations of report.xml: (model type, field) -> type name, and the words known for free text of other tools
-WORD_TYPES = {("Call", "Direction"): "CallDirection", ("Call", "Status"): "CallStatus",
+WORD_TYPES = {("Call", "Direction"): "ModelDirections", ("Call", "Status"): "TelephonyCallStatus",
               ("InstantMessage", "Status"): "MessageStatus", ("Email", "Status"): "MessageStatus",
               ("Notification", "Status"): "MessageStatus", ("InstantMessage", "Type"): "InstantMessageType",
               ("Chat", "ChatType"): "ChatType", ("Party", "Role"): "PartyRole", ("Email", "Priority"): "MailPriority",
@@ -749,8 +749,8 @@ class Exporter:
         for key, written in (("status", status), ("media", video), ("direction", direction)):
             if written:
                 r.take(key)
-        return (r.take_source("app_name", "service", "app") + r.opt("Direction", "CallDirection", direction)
-                + r.opt("Status", "CallStatus", status) + r.stamp("TimeStamp")
+        return (r.take_source("app_name", "service", "app") + r.opt("Direction", "ModelDirections", direction)
+                + r.opt("Status", "TelephonyCallStatus", status) + r.stamp("TimeStamp")
                 + r.opt("Duration", "TimeSpan", timespan(duration) if duration is not None else None)
                 + r.opt("VideoCall", "Boolean", video) + self.people(r, "Parties", r.parties))
 

@@ -65,9 +65,9 @@ WORDS = ("synthetic test message lorem ipsum meeting tomorrow station coffee tra
          "address parcel weekend dinner").split()
 # report.xml words -> database codes (the reverse of the code tables in arca_tools.importers.ufdr.dbreader)
 CODE = {"Deleted": {"Unknown": "0", "Intact": "1", "Deleted": "2", "Trash": "3"},
-        "CallDirection": {"Unknown": "0", "Incoming": "1", "Outgoing": "2"},
-        "CallStatus": {"Unknown": "0", "Missed": "1", "Established": "2", "Voicemail": "5",
-                       "NotEstablishedUnknownReason": "6", "Rejected": "8", "SomethingNew": "7"},
+        "ModelDirections": {"Unknown": "0", "Incoming": "1", "Outgoing": "2"},
+        "TelephonyCallStatus": {"Unknown": "0", "Missed": "1", "Established": "2", "Voicemail": "5",
+                                "NotEstablishedUnknownReason": "6", "Rejected": "8", "SomethingNew": "7"},
         "MessageStatus": {"Default": "0", "Sent": "1", "Read": "3", "Unread": "4", "Delivered": "9"},
         "InstantMessageType": {"AppMessage": "0", "Sms": "1", "Mms": "2", "Rcs": "4"},
         "ChatType": {"Unknown": "0", "OneOnOne": "1", "Group": "2"},
@@ -598,9 +598,9 @@ def main(argv=None) -> int:
         if with_parties:
             parties = (g.party("Calls_Parties", cid, owner, None, "From" if out else "To", True)
                        + g.party("Calls_Parties", cid, peer, f"Synthetic Caller {i}", "To" if out else "From", False))
-        fields = [("Source", "String", "Phone"), ("Direction", "CallDirection", "Outgoing" if out else "Incoming")]
+        fields = [("Source", "String", "Phone"), ("Direction", "ModelDirections", "Outgoing" if out else "Incoming")]
         if status:
-            fields.append(("Status", "CallStatus", status))
+            fields.append(("Status", "TelephonyCallStatus", status))
         if with_time:
             fields += [("TimeStamp", "TimeStamp", when), ("Duration", "TimeSpan", f"00:{i % 60:02d}:{(7 * i) % 60:02d}"),
                        ("VideoCall", "Boolean", "False")]
@@ -614,7 +614,7 @@ def main(argv=None) -> int:
         call(i, BASE_TIME + datetime.timedelta(hours=3 * i), out, "Missed" if not out else "Established",
              f"+999 {2000000 + i:07d}")
     if a.all_call_statuses:
-        words = list(CODE["CallStatus"]) if a.db_extras else [w for w in CODE["CallStatus"] if w != "SomethingNew"]
+        words = [w for w in CODE["TelephonyCallStatus"] if a.db_extras or w != "SomethingNew"]
         for k, word in enumerate(words):
             call(100 + k, BASE_TIME + datetime.timedelta(hours=50 + k), False, word, f"+999 {2100000 + k:07d}")
     elif a.db_extras:
@@ -688,7 +688,7 @@ def main(argv=None) -> int:
                                       + f'<multiModelField name="Attachments" type="Attachment">{att}</multiModelField>')
             models.append(("InstantMessage", xml))
         xml, _ = g.model("Calls", "Call", [("Source", "String", "Synthetic VoIP"),
-                                           ("Direction", "CallDirection", "Incoming")])
+                                           ("Direction", "ModelDirections", "Incoming")])
         models.append(("Call", xml))
         xml, _ = g.model("Contacts", "Contact", [("Source", "String", "Phone")])
         models.append(("Contact", xml))
