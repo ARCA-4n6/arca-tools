@@ -49,6 +49,35 @@ def checked(rec: dict, counter: dict | None = None) -> dict:
     return as_other(rec, reason)
 
 
+def evidence_source(path=None, tables=None, row=None, offset=None, position=None) -> dict | None:
+    """sources[] entry (spec 6.5): only what the tool states. Empty values and negative offsets are left out; None if
+    nothing is left."""
+    entry = {}
+    if isinstance(path, str) and path.strip():
+        entry["path"] = path
+    tables = [t for t in tables or () if t]
+    if tables:
+        entry["tables"] = tables
+    if row:
+        entry["row"] = row
+    if isinstance(offset, int) and offset >= 0:
+        entry["offset"] = offset
+    if isinstance(position, str) and position.strip():
+        entry["position"] = position
+    return entry or None
+
+
+def with_sources(rec: dict, entries) -> dict:
+    """rec with the sources[] entries, without repeated and empty ones; no list if none is left."""
+    out = []
+    for e in entries:
+        if e and e not in out:
+            out.append(e)
+    if out:
+        rec["sources"] = out
+    return rec
+
+
 def missing_file(role: str, reason: str, name=None, original_path=None, url=None, mime=None, size=None,
                  sha256=None) -> dict:
     """missing_files[] entry (spec 5.2). Only what the source states; empty values stay null, nothing is invented."""

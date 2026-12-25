@@ -84,6 +84,15 @@ CODE = {"Deleted": {"Unknown": "0", "Intact": "1", "Deleted": "2", "Trash": "3"}
         "FileDownloadState": {"Canceled": "2"}}
 SQL = {"TimeStamp": "timestamp without time zone", "Boolean": "boolean", "TimeSpan": "interval",
        "Int32": "integer", "Int64": "bigint", "String[]": "text[]", **{k: "integer" for k in CODE if k != "Deleted"}}
+# files a model was read from (SourceInfoNodes): several per model, several tables per file, no table for XML, Offset -1
+SOURCE_NODES = {
+    "InstantMessages": [
+        {"FileName": "chat.db", "FilePath": "/data/data/com.example/databases/chat.db", "TableNames": "message, chat",
+         "Offset": "40960"},
+        {"FileName": "prefs.xml", "FilePath": "/data/data/com.example/shared_prefs/prefs.xml", "TableNames": None,
+         "Offset": "0"}],
+    "Calls": [{"FileName": "calllog.db", "FilePath": "/data/data/com.example/databases/calllog.db",
+               "TableNames": "calls", "Offset": "-1"}]}
 NULL_UUID = "00000000-0000-0000-0000-000000000000"
 
 
@@ -180,6 +189,13 @@ class Gen:
                            SourceIndex=str(self.source_index))
                 types.update(Deleted="smallint", DecodingConfidence="integer", SourceIndex="bigint")
             row.update(db_extra or {})
+            if table in SOURCE_NODES and model_table:   # source in the evidence, only in the database here
+                sid = str(uuid.uuid5(uuid.NAMESPACE_OID, mid))
+                row["SourceInfoId"] = sid
+                self.db.add("SourceInfos", {"Id": sid})
+                for k, node in enumerate(SOURCE_NODES[table]):
+                    self.db.add("SourceInfoNodes", {"Id": str(uuid.uuid5(uuid.NAMESPACE_OID, f"{sid}/{k}")),
+                                                    "SourceInfoDtoId": sid, **node})
             self.db.add(table, row, types)
         return xml, mid
 

@@ -22,10 +22,10 @@ def comparable(rec: dict, content_only: bool = False) -> dict:
     """A record without what must differ: ids that depend on the input file, the renumbered extraction, the SHA-256 the
     exporter adds to every tagged file and the link to RelatedModels (they become models of their own). content_only:
     also without `raw`, the notation of the times and the fields only one of the two sources has (UFDR read from
-    database.db, written as report.xml)."""
+    database.db, written as report.xml), e.g. sources[]."""
     drop = {"extractionId", "x-ufed.extraction_id", "SHA256", "related_model_ids"}
     if content_only:
-        drop |= {"raw", "tz_assumed", "precision", "source_note", "x-ufed.embedded"}
+        drop |= {"raw", "tz_assumed", "precision", "source_note", "x-ufed.embedded", "sources"}
 
     def strip(o, drop=drop):
         if isinstance(o, dict):   # a related file has no content in the package, so no path to it is written

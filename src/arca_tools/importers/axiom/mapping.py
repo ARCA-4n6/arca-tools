@@ -20,6 +20,9 @@ Common to all records
   0 (1970-01-01) is AXIOM's empty time and gives no timestamp (the fragment stays in raw). Fields whose name says
   "Local Time" are local times without zone: raw = formatted_value, encoding text, tz_assumed unknown, no utc. A time
   without a common role below keeps the role x-axiom.<field name in lowercase, non-alphanumerics as _>.
+- sources (spec 6.5): one entry per hit_location, path = source_path. location_value "Table: t(k: N)", with or without
+  "File Offset: N" -> tables, row "k: N", offset; "File Offset N" -> offset; "n/a" -> path only; every other form
+  (column and JSON path, XPath, Picture Offset, ...) -> position, as stored.
 - Files: an Attachment field holds the MIME type; its content comes from the .attachments file. Content -> files[]
   (stored byte-identical); a field without content, with incomplete segments, or with AXIOM's placeholder EXTERNAL
   (content not copied into a full case) -> missing_files[] with reason not_in_source (unreadable for incomplete
@@ -83,9 +86,12 @@ import datetime
 import re
 
 from arca_tools.importers.axiom.reader import Fragment, Hit, list_value
-from arca_tools.importers.common import as_other, missing_file
+from arca_tools.importers.common import as_other, evidence_source, missing_file, with_sources
 
-PLUGIN = {"name": "axiom-importer", "version": "0.1.0"}
+PLUGIN = {"name": "axiom-importer", "version": "0.2.0"}   # 0.2.0: sources[]
+# location_value forms seen in a real case; the closing parenthesis can be missing
+TABLE_ROW_RE = re.compile(r"Table:\s*([^()]+?)\s*\(\s*([^():\s]+)\s*:\s*(-?\d+)\s*\)?\s*(?:File Offset:?\s*(\d+))?")
+FILE_OFFSET_RE = re.compile(r"File Offset:?\s*(\d+)")
 PHONE_RE = re.compile(r"^\+?[\d\s()./-]{5,}$")
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[a-z]{2,}$", re.I)
 JID_RE = re.compile(r"@(s\.whatsapp\.net|g\.us|lid|broadcast)$", re.I)   # WhatsApp ids, not e-mail addresses
@@ -256,6 +262,19 @@ def parties_of(frs: list[Fragment], role: str) -> list[dict]:
     return out
 
 
+def source_of(loc: dict) -> dict | None:
+    """sources[] entry of one hit_location (see module docstring)."""
+    path, value = loc["source_path"], (loc["location_value"] or "").strip()
+    if value in ("", "n/a"):
+        return evidence_source(path)
+    if m := TABLE_ROW_RE.fullmatch(value):
+        table, key, row, offset = m.groups()
+        return evidence_source(path, [table], f"{key}: {row}", int(offset) if offset else None)
+    if m := FILE_OFFSET_RE.fullmatch(value):
+        return evidence_source(path, offset=int(m[1]))
+    return evidence_source(path, position=value)
+
+
 class Mapper:
     """Turns hits into records. probe(fragment_id) -> 'ok', 'external', 'incomplete' or 'absent' (content of an
     attachment, without reading it). Stored files are referenced as 'pending:<fragment id>' until the importer has
@@ -352,7 +371,7 @@ class Mapper:
                "files": files or [], "attrs": attrs, "raw": raw(hit)}
         if missing:
             rec["missing_files"] = missing
-        return rec
+        return with_sources(rec, (source_of(loc) for loc in hit.locations))
 
     def other(self, hit: Hit, derived: bool = False) -> tuple[dict, list]:
         files, missing, atts = self.files(hit, lambda fr: self.file_role(fr, x_role(fr.field.name)))

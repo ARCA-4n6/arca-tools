@@ -296,6 +296,17 @@ Shared by the importers (`src/arca_tools/importers/common.py`), following arca-s
   `remote_only`, `unknown`) and what the source states (name, path, URL, MIME type, size). Nothing is invented and
   no URL is fetched. The LAVA export shows them in the column `Missing Files`.
 
+- `sources[]` (arca-spec 6.5) says where in the evidence a record was read from. The importers take over what the tool
+  states and look nothing up:
+  - AXIOM: every location of a hit, with source path and table and row or offset; forms without a field of their own
+    (XPath, JSON path, `Picture Offset`, ...) go to `position` as stored.
+  - UFDR: from `database.db` (`SourceInfoNodes`), one entry per file with its tables and the offset; an offset of -1 is
+    taken as not stated. `report.xml` has the same after all models; that is not read, so records of the XML route
+    have no `sources[]`. Media: the path of the file.
+  - LAVA: the columns `source_file` and `source_files` of the row, else the `source_path` of the artifact, which can name
+    several files read for the whole artifact.
+  - The exporters do not write `sources[]` yet.
+
 The UFDR rules and their reasons are in the docstring of `src/arca_tools/importers/ufdr/mapping.py`. In short:
 
 - Messages: `TimeStamp` gets the role `message`, because the model does not say whether it is the sent or

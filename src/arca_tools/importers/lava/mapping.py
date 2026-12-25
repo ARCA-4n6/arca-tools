@@ -48,6 +48,10 @@ e3943c8, column names checked on 2026.5.2-dev output):
   path, size, MIME type from Message Type), see MISSING_FILE_COLUMNS.
 - SMS, MMS and the combined table hold the same messages; each is kept as its own record (spec 6.4).
 
+sources (spec 6.5): the columns source_file (path) and source_files (one path, or several in one text -> position, as
+stored) of the row, where the artifact has them and they are filled; else source_path of the artifact in
+_lava_data.lava, one entry per line. The latter are the files the LEAPP read for the whole artifact.
+
 Missing files: a media reference whose file is not in the LAVA folder becomes a missing file (not_in_source, with
 the media item's source path, name and type); a reference without media item becomes one with reason unknown.
 
@@ -61,9 +65,9 @@ import datetime
 import json
 import re
 
-from arca_tools.importers.common import missing_file
+from arca_tools.importers.common import evidence_source, missing_file, with_sources
 
-PLUGIN = {"name": "lava-importer", "version": "0.1.0"}
+PLUGIN = {"name": "lava-importer", "version": "0.2.0"}   # 0.2.0: sources[]
 PHONE_RE = re.compile(r"^\+?[\d\s()./-]{5,}$")
 HTML_TAG_RE = re.compile(r"<[^>]*>")
 DUR_RE = re.compile(r"^(?:(\d+)\.)?(\d{1,2}):(\d{2}):(\d{2})(?:\.(\d+))?$")
@@ -284,7 +288,19 @@ class Mapper:
                                                                           for r in rows]}}
         if missing:
             rec["missing_files"] = missing
-        return rec
+        return with_sources(rec, self.sources(a, rows))
+
+    @staticmethod
+    def sources(a: Artifact, rows: list[dict]) -> list:
+        out = []
+        for row in rows:
+            one, several = text(row.get("source_file")), text(row.get("source_files"))
+            if one:
+                out.append(evidence_source(one))
+            if several:   # the separator differs between artifacts, so the text is not split
+                out.append(evidence_source(position=several) if re.search(r"[;,\n]", several)
+                           else evidence_source(several))
+        return out or [evidence_source(p.strip()) for p in str(a.art.get("source_path") or "").splitlines()]
 
     # ------------------------------------------------------------------ messages
     def message(self, a: Artifact, rows: list[dict]) -> dict:

@@ -31,6 +31,9 @@ How the models are assembled (P):
 - Embedded messages (IsEmbeddedOnly true; report.xml nests them in their parent message as EmbeddedInstantMessage)
   have no column that names the parent; they are yielded like other messages (in their chat if ChatId names one). report.xml <RelatedModels> have no link in the database; their rows are models of their own (the
   XML route yields them as records of their own too).
+- Source in the evidence: <Model>.SourceInfoId -> SourceInfoNodes, one row per file (FileName, FilePath, NodeId,
+  TableNames, Offset; seen in the same UFDR, 2026-12-25). The rows are kept as stored under "source_info" of a
+  model that becomes a record of its own; children do not repeat them. -1 is an Offset that is not stated.
 - Array columns (text[], ...) are report.xml <multiField>s: one value per element, an empty array gives no field
   (P: Email Labels, FileDownload DownloadURLChains, SearchedItem SearchResults equal by id). A code the reader does
   not know leaves the field empty; the number is kept under "db".
@@ -144,6 +147,8 @@ FILE_TABLES = {"Nodes", "NodesMetaData", "ReportPaths", "FileSystems", "MediaAtt
 EXAMINER_TABLES = {"CaseTags", "Taggables", "SessionTaggablesHistory", "Translations", "TranslationsData",
                    "SpeechToText", "EntityBookmarks", "HexBookmarks", "Notes_LastModifier"}
 EXTRACTION_TABLES = {"ExtractionInfos"}
+SOURCE_TABLE = "SourceInfoNodes"
+SOURCE_LINKS = ("SourceInfoDtoId", "SourceInfoId")   # column naming the SourceInfos row; the first one present
 
 
 class DbUnreadable(Exception):
@@ -291,7 +296,7 @@ class DbSource:
 
     def _needed(self, tables) -> set[str]:
         names = {t["name"] for t in tables}
-        need = set(FILE_TABLES | EXTRACTION_TABLES) & names
+        need = set(FILE_TABLES | EXTRACTION_TABLES | {SOURCE_TABLE}) & names
         for t in tables:
             cols = t["columns"]
             if t["name"] in EXAMINER_TABLES | DB_ONLY_TABLES:
@@ -321,7 +326,7 @@ class DbSource:
         q = lambda s: '"' + s.replace('"', '""') + '"'   # noqa: E731
         for name, cols in self.columns.items():
             for c in cols:
-                if c in ("Id", "ReferenceId", "ModelId", "ChatId", "NodeDtoId", "NodeId") or c.endswith("DtoId"):
+                if c in ("Id", "ReferenceId", "ModelId", "ChatId", "NodeDtoId", "NodeId", "SourceInfoId") or c.endswith("DtoId"):
                     self.db.execute(f"CREATE INDEX {q('i_' + name + '_' + c)} ON {q(name)}({q(c)})")
         self.db.commit()
         self.db.row_factory = sqlite3.Row
@@ -332,6 +337,11 @@ class DbSource:
                                             "type": self._code("ExtractionInfos", "Type", r["Type"]),
                                             "deviceName": r["DeviceName"], "fullName": r["FullDeviceName"]}
         self._relations = self._find_relations()
+        cols = self.columns.get(SOURCE_TABLE, [])
+        self.source_link = next((c for c in SOURCE_LINKS if c in cols), None)
+        if cols and self.source_link is None:
+            self.notes.append(("warning", f"{SOURCE_TABLE} has no column {' or '.join(SOURCE_LINKS)} "
+                                          f"(columns: {', '.join(cols)}): no sources"))
 
     def _select(self, table, where: str = "", args=()):
         if table not in self.columns:
@@ -476,7 +486,25 @@ class DbSource:
                 if path is not None:
                     m["fields"]["attachment_extracted_path"] = path["Path"]
         m["db"] = {"table": table, "columns": db_cols}
+        if depth == 0 and self.source_link and "SourceInfoId" in cols and row["SourceInfoId"]:
+            info = [self._source_info(r) for r in self._select(
+                SOURCE_TABLE, f'WHERE "{self.source_link}" = ? ORDER BY rowid', (row["SourceInfoId"],))]
+            if info:
+                m["source_info"] = info
         return m
+
+    def _source_info(self, r) -> dict:
+        """One SourceInfoNodes row as stored, without empty columns; NodePath = path of the node it names, if the row
+        has no path itself."""
+        info = {k: r[k] for k in r.keys() if r[k] not in (None, "")}
+        path, name = info.get("FilePath"), info.get("FileName")
+        if path and name and not path.endswith(name):
+            self.counts["source path without file name"] += 1
+        if not path and not name and info.get("NodeId") and "Nodes" in self.columns:
+            node = self._select("Nodes", 'WHERE "Id" = ?', (info["NodeId"],)).fetchone()
+            if node is not None and node["AbsolutePath"]:
+                info["NodePath"] = node["AbsolutePath"]
+        return info
 
     def _media_items(self, node_id: str) -> dict:
         """report.xml file items (section File) from the MediaAttributes row of a node (MEDIA_ITEMS). An array with
@@ -638,6 +666,9 @@ class DbSource:
         if self.counts.get("chat PaId shared by several chats (not used)"):
             out.append(("warning", f"{self.counts['chat PaId shared by several chats (not used)']} PaId value(s) "
                                    "shared by several chats: not used to link messages"))
+        if self.counts.get("source path without file name"):
+            out.append(("warning", f"{self.counts['source path without file name']} {SOURCE_TABLE} row(s) whose FilePath "
+                                   "does not end with FileName: sources[].path is FilePath, FileName only in raw"))
         if self.counts.get("messages without chat row"):
             out.append(("info", f"{self.counts['messages without chat row']} message(s) without an existing chat row "
                                 "(InstantMessages.ChatId matches no Chats.Id or Chats.PaId): no thread"))

@@ -123,6 +123,11 @@ App of a record (spec 5.2, attrs.app and attrs.app_name, since plugin 0.5.0)
 - source_artifact = the plain UFED model type (Call, Chat, InstantMessage, ...), or `tagged file` for media; the tool is
   in the provenance.
 
+sources (spec 6.5, since plugin 0.6.0): from "source_info" of the model, which only the database.db reader gives; one
+entry per file: path = FilePath, else FileName, else the path of the node; tables = TableNames; offset = Offset (-1 = not
+stated, left out). media: the path of the tagged file. Records read from report.xml have no sources except media: there
+they are in <extraInfos>, after all models, and are not read.
+
 Timestamps: encoding iso8601, raw = the text as stored, utc computed here from the offset in the text
 (spec 6.3 says the host computes it; this importer plays both roles).
 """
@@ -131,7 +136,7 @@ from __future__ import annotations
 import datetime
 import re
 
-from arca_tools.importers.common import missing_file
+from arca_tools.importers.common import evidence_source, missing_file, with_sources
 
 # 0.2.0: neutral locators model=<id> / file=<id> for both sources (record ids changed, spec 6.2)
 # 0.3.0: Email, VisitedPage, AppsUsageLog, ApplicationUsage, Notification, DeviceConnectivity, SearchedItem,
@@ -143,7 +148,8 @@ from arca_tools.importers.common import missing_file
 #        as in report.xml. Locators and record ids stay; the output for the same input changes.
 # 0.5.0: attrs.app_name from Source (APP_SOURCE_MODELS), from Name of ApplicationUsage and from decodedApplication of
 #        tagged files; source_artifact without the prefix "UFED". Locators and record ids stay.
-PLUGIN = {"name": "ufdr-importer", "version": "0.5.0"}
+# 0.6.0: sources[]. Locators and record ids stay.
+PLUGIN = {"name": "ufdr-importer", "version": "0.6.0"}
 # UFED model types whose field Source names the app the data belongs to: checked per model type on a real UFDR
 # (reportVersion 8.5, database.db and report.xml), every value an app name. Not listed, because Source names a log or a
 # database for all or some of their models: AppsUsageLog, ApplicationUsage, DeviceConnectivity, DeviceEvent,
@@ -258,6 +264,17 @@ def locator(m: dict) -> str:
     if a.get("id"):
         return f"model={a['id']}"
     return f"model_type={m['type']};source_index={a.get('source_index')}"
+
+
+def model_sources(m: dict) -> list:
+    """sources[] entries of a model (see module docstring)."""
+    out = []
+    for s in m.get("source_info") or ():
+        offset = s.get("Offset")
+        out.append(evidence_source(s.get("FilePath") or s.get("FileName") or s.get("NodePath"),
+                                   [t.strip() for t in (s.get("TableNames") or "").strip("{}").split(",")],
+                                   offset=int(offset) if re.fullmatch(r"\d+", offset or "") else None))
+    return out
 
 
 def from_db(m: dict | None) -> bool:
@@ -675,9 +692,10 @@ class Mapper:
             if value is None or name in MEDIA_SKIP_ITEMS or name in MEDIA_TIMES:
                 continue
             attrs.setdefault("x-ufed.meta." + re.sub(r"[^a-z0-9_.-]", "_", name.lower()), value)
-        return {"type": "media", "locator": f"file={a.get('id')}", "times": times, "parties": [],
-                "text": None, "files": [{"sha256": sha, "role": "self"}],
-                "attrs": {k: v for k, v in attrs.items() if v is not None or k in ("media_kind", "mime")}, "raw": fd}
+        rec = {"type": "media", "locator": f"file={a.get('id')}", "times": times, "parties": [],
+               "text": None, "files": [{"sha256": sha, "role": "self"}],
+               "attrs": {k: v for k, v in attrs.items() if v is not None or k in ("media_kind", "mime")}, "raw": fd}
+        return with_sources(rec, [evidence_source(a.get("path"))])
 
     def records(self, kind: str, m: dict, ctx: dict | None):
         """Yield records for one reader event. Models in related_models (report.xml <RelatedModels>) become
@@ -687,7 +705,8 @@ class Mapper:
         if related:   # m itself stays unchanged: a deferred model is mapped again later
             m = {**{k: v for k, v in m.items() if k != "related_models"},
                  "related_model_ids": [r["attrs"].get("id") for r in related]}
-        yield from self._records(kind, m, ctx)
+        for rec in self._records(kind, m, ctx):   # raw: the model, for messages in a chat {"model", "chat"}
+            yield with_sources(rec, model_sources(rec["raw"].get("model") or rec["raw"]))
         for r in related:
             yield from self.records("model", r, None)
 
