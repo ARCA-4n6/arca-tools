@@ -39,14 +39,17 @@ def as_other(rec: dict, reason: str) -> dict:
     return dict(rec, type="other", attrs=attrs)
 
 
-def checked(rec: dict, counter: dict | None = None) -> dict:
-    """rec unchanged, or as `other` if its type requires a part it lacks. counter counts the reasons."""
+def checked(rec: dict) -> dict:
+    """rec unchanged, or as `other` if its type requires a part it lacks."""
     reason = type_problem(rec)
-    if reason is None:
-        return rec
-    if counter is not None:
-        counter[reason] = counter.get(reason, 0) + 1
-    return as_other(rec, reason)
+    return rec if reason is None else as_other(rec, reason)
+
+
+def count_other(rec: dict, counter: dict, prefix: str = "") -> None:
+    """Count the reason if rec was kept as `other` by as_other(). Call it only for records taken by the selection."""
+    reason = rec["attrs"].get("x-arca-tools.not_mapped_because")
+    if reason:
+        counter[prefix + reason] = counter.get(prefix + reason, 0) + 1
 
 
 def evidence_source(path=None, tables=None, row=None, offset=None, position=None) -> dict | None:

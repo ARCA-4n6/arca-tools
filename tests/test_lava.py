@@ -228,14 +228,15 @@ def test_lava_roundtrip(arca_spec, lava, package, tmp_path):
 def test_type_rules():
     """Incomplete message, call, contact and location keep their type; only a type whose schema requires the
     missing part (here app_usage without time) does not fit and becomes other."""
-    from arca_tools.importers.common import checked, missing_file
+    from arca_tools.importers.common import checked, count_other, missing_file
     base = {"locator": "x", "times": [], "parties": [], "text": None, "files": [], "raw": {}}
     for rtype, attrs in (("message", {"direction": "unknown"}), ("call", {}), ("contact", {}),
                          ("location", {"latitude": 1.0, "longitude": 2.0})):
         assert checked(dict(base, type=rtype, attrs=attrs))["type"] == rtype
-    counter = {}
-    usage = checked(dict(base, type="app_usage", attrs={"app": "a", "activity": "launch"}), counter)
+    usage = checked(dict(base, type="app_usage", attrs={"app": "a", "activity": "launch"}))
     assert usage["type"] == "other" and usage["attrs"]["x-arca-tools.intended_type"] == "app_usage"
+    counter = {}
+    count_other(usage, counter)
     assert counter == {"app_usage without time": 1}
     assert missing_file("attachment", "remote_only", url="https://example.invalid", name="", size=-1) == {
         "role": "attachment", "reason": "remote_only", "url": "https://example.invalid"}   # nothing invented

@@ -35,7 +35,7 @@ import time
 from pathlib import Path
 
 from arca_tools import selection
-from arca_tools.importers.common import checked, stored_refs
+from arca_tools.importers.common import checked, count_other, stored_refs
 from arca_tools.importers.lava.mapping import PLUGIN, Artifact, Mapper, part_key, possible_types, tstamp
 from arca_tools.writer import PackageWriter, sha256_file
 
@@ -234,9 +234,10 @@ def import_lava(folder: Path, out: Path, schemas: Path, files: str = "all", vali
                     n_records += 1
                     continue
                 for rec in mapper.records(a, rows):
-                    rec = checked(rec, demoted)
+                    rec = checked(rec)
                     if not sel.matches(rec):
                         continue
+                    count_other(rec, demoted)
                     if lazy:
                         take_files(rec)
                     w.add_record(rec, prov)

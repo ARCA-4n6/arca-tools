@@ -42,7 +42,7 @@ from pathlib import Path, PureWindowsPath
 from arca_tools import selection
 from arca_tools.importers.axiom.mapping import PLUGIN, Mapper, own_path, slug, value_of
 from arca_tools.importers.axiom.reader import AxiomCase, SegmentStream, list_value
-from arca_tools.importers.common import checked, stored_refs
+from arca_tools.importers.common import checked, count_other, stored_refs
 from arca_tools.writer import PackageWriter, sha256_file
 
 HOST = {"name": "axiom-importer (standalone host)", "version": "0.1.0"}
@@ -113,13 +113,11 @@ def import_axiom(case_path: Path, out: Path, schemas: Path, validate: bool = Fal
                                          "(spec section 3)")
                     unassigned += 1
                 rec, atts = mapper.record(hit)
-                rec = checked(rec, demoted)
-                if rec["type"] == "other" and rec["attrs"].get("x-arca-tools.not_mapped_because") == \
-                        "media without file":
-                    demoted["media without file"] = demoted.get("media without file", 0) + 1
+                rec = checked(rec)
                 rec["device_id"] = dev
                 if not sel.matches(rec):
                     continue
+                count_other(rec, demoted)
                 shas, main = {}, next((fr.id for fr, role in atts if role == "self"), None)
                 if main is None:
                     main = next((fr.id for fr, role in atts if role == "attachment"), None)

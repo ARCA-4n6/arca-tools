@@ -44,7 +44,7 @@ from pathlib import Path
 
 from arca_tools import selection
 from arca_tools.writer import PackageWriter, sha256_file
-from arca_tools.importers.common import checked, stored_refs
+from arca_tools.importers.common import checked, count_other, stored_refs
 from arca_tools.importers.ufdr.dbreader import DbSource, DbUnreadable
 from arca_tools.importers.ufdr.mapping import PLUGIN, Mapper, from_db, media_kind, one, tstamp
 from arca_tools.importers.ufdr.reader import UfdrSource
@@ -287,7 +287,6 @@ def _import(src, read_from, source_notes, t0, ufdr, out, schemas, files, validat
 
         mapper = Mapper(resolve, describe)
         counts = {}
-        demoted: dict[str, int] = {}
         demoted_models: dict[str, int] = {}   # "<UFED model type>: <reason>" -> count
         table.db.execute("CREATE TABLE seen (locator TEXT PRIMARY KEY)")
         prov = {"x-ufed.read_from": read_from}
@@ -298,13 +297,10 @@ def _import(src, read_from, source_notes, t0, ufdr, out, schemas, files, validat
             if table.db.execute("INSERT OR IGNORE INTO seen VALUES (?)", (rec["locator"],)).rowcount == 0:
                 stats["duplicates_skipped"] += 1
                 return
-            intended = rec["type"]
-            rec = checked(rec, demoted)
-            if rec["type"] != intended:   # counted per UFED model type and reason for the log
-                key = f"{rec['attrs'].get('x-ufed.model_type')}: {rec['attrs']['x-arca-tools.not_mapped_because']}"
-                demoted_models[key] = demoted_models.get(key, 0) + 1
+            rec = checked(rec)
             if not sel.matches(rec):
                 return
+            count_other(rec, demoted_models, f"{rec['attrs'].get('x-ufed.model_type')}: ")
             if lazy:
                 take_files(rec)
             w.add_record(rec, prov)

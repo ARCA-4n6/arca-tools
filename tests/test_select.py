@@ -111,6 +111,29 @@ def test_ufdr_media_by_type(arca_spec, tmp_path):
     assert stored(tmp_path / "m.arca") == {f["sha256"] for r in recs for f in r["files"]}
 
 
+@pytest.mark.parametrize("tool, rtype", [("ufdr", "web_visit"), ("lava", "app_usage"), ("axiom", "message")])
+def test_kept_as_other_counts_only_taken_records(arca_spec, tmp_path, tool, rtype):
+    """Records that are left out give no 'kept as other' warning; with --types other they are taken and counted."""
+    from importlib import import_module
+    from test_axiom import make_axiom
+    src = tmp_path / "src"
+    if tool == "ufdr":
+        make_ufdr(src, "--chats", "1", "--messages-per-chat", "1", "--core-types")
+    else:
+        {"lava": make_lava, "axiom": make_axiom}[tool](src)
+    run = getattr(import_module(f"arca_tools.importers.{tool}.importer"), f"import_{tool}")
+    kept, warned = {}, {}
+    for name in (rtype, "other"):
+        pkg = tmp_path / f"{name}.arca"
+        kept[name] = run(src, pkg, arca_spec / "schemas" / "0.1", sel=sel("--types", name),
+                         progress=lambda m: None)["kept_as_other"]
+        warned[name] = any(b"kept as other" in zipfile.ZipFile(seg).read("log.jsonl")
+                           for seg in (pkg / "containers").glob("*.zip")
+                           if "log.jsonl" in zipfile.ZipFile(seg).namelist())
+    assert kept[rtype] == {} and not warned[rtype]
+    assert kept["other"] and warned["other"]
+
+
 def test_main_exit_code_when_nothing_found(arca_spec, ufdr, capsys):
     from arca_tools.importers.ufdr.importer import main
     d, _ = ufdr

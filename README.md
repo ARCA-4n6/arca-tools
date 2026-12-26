@@ -407,6 +407,8 @@ application itself shows the output.
 
 ## UFDR export
 
+**Experimental.** Cellebrite Reader shows chats and messages; pictures in the chats do not open yet.
+
 `arca-export-ufdr` writes a folder with `<name>.ufdr`, an id map (`arca-export-ufdr-map.jsonl`) and the export
 receipt. The file is a **conversion, not a Cellebrite extraction**. Project name, extraction names and the metadata
 section "Additional Fields" say so, together with the package id and the hashes of the original inputs. A partial
@@ -430,7 +432,8 @@ UFDR files for Cellebrite Reader, and the readers UFEDLib and IPED. `reportVersi
 `DbData` folder; programs that need the PostgreSQL dump of newer UFDRs cannot read the file.
 
 Checked with synthetic data (2026-12-24): UFDR → ARCA → UFDR → ARCA gives the same records and files from both sources;
-UFEDLib and SAUCE read the output. **Not checked: Cellebrite Reader, Physical Analyzer and Pathfinder.** Measured:
+UFEDLib and SAUCE read the output. Checked in Cellebrite Reader (2026-12-25): chats and messages are shown,
+pictures in the chats do not open. **Not checked: Physical Analyzer and Pathfinder.** Measured:
 275,200 records and 40,000 files in 72 s, 125 MB memory. Quoted messages (`x-ufed.embedded_only`) stay inside the message that quotes them.
 
 ## Performance notes (synthetic, 4 vCPU container, 15 GB RAM, SSD, 2026-12-21)
